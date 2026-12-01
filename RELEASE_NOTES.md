@@ -2,19 +2,20 @@
 
 ## 按设备下载
 
-| 你的设备 | 点这个文件下载 |
+| 你的设备 | 下载这个文件 |
 | --- | --- |
-| Windows 10 / 11（64 位） | **小白解压-Windows-10-11-x64.exe** |
-| Windows 7（64 位） | **小白解压-Windows-7-x64.exe** |
-| Linux（64 位，实验版） | **小白解压-Linux-x86_64.tar.gz** |
-| 安卓手机 | **小白解压-Android-手机版.apk** |
-| 想看源码 | **小白解压-Windows-源码.zip** / **小白解压-Android-源码.zip** |
+| Windows 10 / 11（64 位） | **XiaoBaiJieya-Windows-10-11-x64.exe** |
+| Windows 7（64 位） | **XiaoBaiJieya-Windows-7-x64.exe** |
+| Linux（64 位，实验版） | **XiaoBaiJieya-Linux-x86_64.tar.gz** |
+| 安卓手机 | **XiaoBaiJieya-Android.apk** |
+| Windows 源码 | **XiaoBaiJieya-Windows-Source.zip** |
+| 安卓源码 | **XiaoBaiJieya-Android-Source.zip** |
 
-Windows 版是单文件 exe，7-Zip 已经打进程序里，下载后双击就能用，不用另装任何东西。
+文件名里直接写了 Windows / Linux / Android，看到系统名就知道该下哪个，不用翻说明。
 
-安卓版是 debug 签名，安装前先卸掉旧版本。
-
-Linux 版是实验版，在 Ubuntu 22.04 x86_64 上打包，解压后运行 `小白解压-Linux-x86_64`；如果没执行权限，先在终端执行 `chmod +x 小白解压-Linux-x86_64`。其他发行版可能需要补依赖。
+- Windows 版：单文件 exe，7-Zip 已内置，下载后双击就能用，不用另装东西。
+- 安卓版：debug 签名，安装前先卸载旧版本。
+- Linux 版：实验版，在 Ubuntu 22.04 x86_64 上打包。解压后运行 `XiaoBaiJieya-Linux-x86_64`；没有执行权限就先在终端执行 `chmod +x XiaoBaiJieya-Linux-x86_64`。其他发行版可能需要补依赖。
 
 ## 说明
 

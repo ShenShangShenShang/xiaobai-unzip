@@ -2,24 +2,26 @@
 
 > 给「不会解压的人」用的傻瓜式解压 / 压缩工具。电脑版 + 手机版。
 > **源码开放，但禁止商用**（PolyForm Noncommercial License 1.0.0）。
-
-制作者：**神殇**　反馈与建议：**QQ 群 908745038**
-
-当前版本：电脑版 **v1.8.2** / 手机版 **v2.5.1**
+> 制作者：**神殇**　反馈与建议：**QQ 群 908745038**
 
 ## 下载（按设备选）
 
-去 [Releases 下载页](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/latest)，按文件名选：
+不用看说明，文件名里直接写了系统。点下面表格里对应的名字即可。
 
-| 你的设备 | 下载文件 |
+| 你的设备 | 下载这个文件 |
 | --- | --- |
-| Windows 10 / 11（64 位） | `小白解压-Windows-10-11-x64.exe` |
-| Windows 7（64 位） | `小白解压-Windows-7-x64.exe` |
-| Linux（64 位，实验版） | `小白解压-Linux-x86_64.tar.gz` |
-| 安卓手机 | `小白解压-Android-手机版.apk` |
-| 源码 | `小白解压-Windows-源码.zip` / `小白解压-Android-源码.zip` |
+| Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-10-11-x64.exe)** |
+| Windows 7（64 位） | **[XiaoBaiJieya-Windows-7-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-7-x64.exe)** |
+| Linux（64 位，实验版） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
+| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Android.apk)** |
+| Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Manual-Windows.txt) |
+| 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Manual-Android.txt) |
+| 安卓测试报告 | [XiaoBaiJieya-TestReport-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-TestReport-Android.txt) |
+| 文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/SHA256SUMS.txt) |
 
-Windows 版双击就能用，7-Zip 已内置；安卓版安装前先卸旧版；Linux 版解压后运行，需要图形桌面。
+- **Windows 版**：单文件 exe，7-Zip 已内置，下载后双击就能用，不用另装任何东西。
+- **安卓版**：debug 签名，安装前先卸载旧版本。
+- **Linux 版**：实验版，在 Ubuntu 22.04 x86_64 上打包。解压后运行 `XiaoBaiJieya-Linux-x86_64`；如果没有执行权限，先在终端执行 `chmod +x XiaoBaiJieya-Linux-x86_64`。其他发行版可能需要补依赖。
 
 ## 为什么做
 
@@ -41,18 +43,27 @@ Windows 版双击就能用，7-Zip 已内置；安卓版安装前先卸旧版；
 
 ### 电脑版
 
-1. 打开 `小白解压.exe`（单文件，7-Zip 引擎已内置，不用另装）。
+1. 打开 `XiaoBaiJieya-Windows-10-11-x64.exe`（Win7 用 `XiaoBaiJieya-Windows-7-x64.exe`）。单文件，7-Zip 引擎已内置，不用另装。
 2. 把压缩包拖进窗口（也可以点「选择压缩包」，或把文件拖到 exe 图标上）。
 3. 想整包解开就点 **全解**；只想解一部分，就在列表里双击勾选，再点 **解压选中**。
 4. 要打包就点 **压缩**：添加文件/文件夹 → 选 7z 或 zip → 选档位、是否分卷、密码 → 开始。
-5. 结果默认落在 `Download\小白解压\`（或源文件旁，取决于入口）。
+5. 结果默认落在 `Download/小白解压/`（或源文件旁，取决于入口）。
 
 ### 手机版
 
-1. 安装 APK，首次进入按提示给「所有文件访问」权限。
+1. 安装 `XiaoBaiJieya-Android.apk`，首次进入按提示给「所有文件访问」权限。
 2. 点 **选择压缩包**，或在别的应用里「用其他应用打开 → 小白解压」。
 3. 解压完在结果卡里点「打开文件夹」；系统认不出文件管理器时，会给出可复制的路径 / 内嵌目录列表。
 4. 要压缩点 **新建压缩包（打包）**：添加文件或文件夹 → 格式 / 档位 / 分卷 / 密码 → 开始。
+
+### Linux（实验版）
+
+```bash
+tar -xzf XiaoBaiJieya-Linux-x86_64.tar.gz
+cd linux_pkg
+chmod +x XiaoBaiJieya-Linux-x86_64
+./XiaoBaiJieya-Linux-x86_64
+```
 
 ## 功能
 
@@ -81,19 +92,32 @@ Windows 版双击就能用，7-Zip 已内置；安卓版安装前先卸旧版；
 - 分卷：100MB / 500MB / 1GB / 4GB / 10GB
 - 可选密码（7z 同时加密文件名 `-mhe=on`）
 
-### 界面
+### 界面（v1.8）
 
 - 电脑版：单页 + 底部三个大按钮；右上角一键切换浅色 / 暗色，选择会记住
 - 手机版：品牌头、卡片式布局、更大的主按钮；「关于」里写明了制作者、反馈与建议群和仓库地址
 
 ## 目录结构
 
-```
-desktop/    电脑版（Python + Tkinter）
-android/    手机版（原生 Android / Java）
+仓库里放完整源码，安装包放 Releases。
+
+```text
+.
+├─ desktop/           电脑版（Python + Tkinter）
+│  ├─ ui.py           单页界面 / 暗色模式
+│  ├─ core.py         7-Zip 封装：列表、解压、压缩、密码本
+│  ├─ treeutil.py     目录树与解压项计算
+│  ├─ test_*.py       自动化测试
+│  ├─ build.bat       Win10/11 打包（Python 3.13）
+│  └─ build-win7.bat  Win7 打包（Python 3.9 + PyInstaller 5.13.2）
+└─ android/           手机版（原生 Android，纯 Java）
+   ├─ app/src/main/java/com/shenshang/lvxia/
+   ├─ app/src/main/res/
+   ├─ app/src/test/java/com/shenshang/lvxia/
+   └─ app/build.gradle
 ```
 
-完整可运行源码包在 Releases 的 `小白解压-Windows-源码.zip`、`小白解压-Android-源码.zip` 里；仓库里的 `desktop/`、`android/` 是同一份源码。
+> `desktop/bin/7z.exe`、`desktop/bin/7z.dll` 属于第三方 7-Zip 二进制，未纳入仓库；自行从 7-Zip 官网下载后放到 `desktop/bin/`，或直接使用 Releases 里已经内置引擎的 exe。
 
 ## 从源码运行 / 构建
 
@@ -130,7 +154,7 @@ gradle assembleRelease   # JDK 17 + SDK 34
 - rar 只能解、不能压（7-Zip 的能力边界）
 - Android 没有「打开文件夹」的标准接口，部分系统只会弹网盘；此时用应用内目录列表或复制路径
 - 手机版 APK 为 debug 签名，装之前先卸旧版
-- Linux 版是实验版，主要在 Ubuntu 22.04 x86_64 上验证
+- Linux 版为实验版，仅在 Ubuntu 22.04 x86_64 验证打包，其他发行版可能需要补依赖
 
 ## 开源协议
 
