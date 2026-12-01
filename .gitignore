@@ -10,3 +10,4 @@ app/build/
 .gradle/
 *.apk
 *.exe
+!desktop/bin/7z.exe

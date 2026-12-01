@@ -118,7 +118,7 @@ chmod +x XiaoBaiJieya-Linux-x86_64
    └─ app/build.gradle
 ```
 
-> `desktop/bin/7z.exe`、`desktop/bin/7z.dll` 属于第三方 7-Zip 二进制，未纳入仓库；自行从 7-Zip 官网下载后放到 `desktop/bin/`，或直接使用 Releases 里已经内置引擎的 exe。
+> `desktop/bin/7z.exe` 与 `desktop/bin/7z.dll` 是 7-Zip 官方二进制，已随 `desktop/` 一并纳入仓库；也可以从 7-Zip 官网更新。
 
 ## 从源码运行 / 构建
 
