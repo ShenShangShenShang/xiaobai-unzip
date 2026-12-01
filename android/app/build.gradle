@@ -1,0 +1,67 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.shenshang.lvxia'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.shenshang.lvxia"
+        minSdk 21
+        targetSdk 34
+        versionCode 8
+        versionName "2.5.1"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+        debug {
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // 必须解压出来：7zzs 要作为可执行文件被 exec，塞在 APK 里的 .so 没法执行
+            useLegacyPackaging true
+            keepDebugSymbols += "**/lib7zzs.so"
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            returnDefaultValues = true
+            all {
+                jvmArgs '--add-opens=java.base/java.io=ALL-UNNAMED',
+                        '--add-opens=java.base/java.lang=ALL-UNNAMED',
+                        '--add-opens=java.base/java.util=ALL-UNNAMED'
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'me.zhanghai.android.libarchive:library:1.1.6'
+    // 纯 Java 的 7z 解码（支持 AES-256 与加密头，不依赖任何二进制）
+    implementation 'org.apache.commons:commons-compress:1.26.2'
+    implementation 'commons-io:commons-io:2.16.1'
+    implementation 'org.tukaani:xz:1.10'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.12.2'
+}

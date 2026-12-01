@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="小白解压"
+        android:requestLegacyExternalStorage="true"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 1) 有明确 MIME 的：系统文件管理器、浏览器下载完点「打开」 -->
+            <intent-filter tools:ignore="AppLinkUrlError">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/x-rar-compressed" />
+                <data android:mimeType="application/vnd.rar" />
+                <data android:mimeType="application/x-7z-compressed" />
+                <data android:mimeType="application/x-tar" />
+                <data android:mimeType="application/gzip" />
+                <data android:mimeType="application/x-gzip" />
+                <data android:mimeType="application/x-xz" />
+                <data android:mimeType="application/x-bzip2" />
+                <data android:mimeType="application/zstd" />
+                <data android:mimeType="application/x-lz4" />
+                <data android:mimeType="application/x-iso9660-image" />
+                <data android:mimeType="application/vnd.ms-cab-compressed" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <!--
+              2) content:// 全收。QQ / 微信 / 浏览器的 FileProvider 给出来的 URI 经常
+                 看不出扩展名，MIME 也一律报 octet-stream 甚至 */*，只按 MIME 注册会
+                 在「用其他应用打开」列表里被漏掉，所以这一条必须兜住。
+                 进来以后在代码里认包，不是压缩包就转去打包，不会误操作。
+            -->
+            <intent-filter tools:ignore="AppLinkUrlError">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:scheme="content" android:mimeType="*/*" />
+            </intent-filter>
+            <!-- 3) 老的 file:// 路径：只认压缩包后缀，免得满屏都是我们 -->
+            <intent-filter tools:ignore="AppLinkUrlError">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.OPENABLE" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.7z" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.zip" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.rar" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.tar" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.gz" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.tgz" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.bz2" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.xz" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.zst" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.lz4" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.iso" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.cab" />
+                <data android:scheme="file" android:mimeType="*/*" android:pathPattern=".*\\.001" />
+            </intent-filter>
+            <!-- 4) 从别的应用「分享」过来 -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <provider
+            android:name=".ExportProvider"
+            android:authorities="com.shenshang.lvxia.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+    </application>
+</manifest>

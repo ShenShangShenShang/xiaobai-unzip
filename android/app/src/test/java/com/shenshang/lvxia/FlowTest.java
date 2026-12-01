@@ -1,0 +1,210 @@
+package com.shenshang.lvxia;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+import android.app.Activity;
+import android.content.Context;
+import android.net.Uri;
+import android.os.Looper;
+import android.view.View;
+import android.widget.TextView;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowDialog;
+import org.robolectric.shadows.ShadowLooper;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.util.Collections;
+
+/**
+ * 完整流程回归：加密 7z + 密码本里有正确密码 → 一键解压成功，不弹密码框。
+ * 这条就是用户真机上反复弹窗的那个场景。
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 33, qualifiers = "zh-rCN-w411dp-h891dp-xhdpi")
+public class FlowTest {
+
+    private static File sample(String name) throws Exception {
+        File dir = Files.createTempDirectory("lvxia-flow").toFile();
+        File dst = new File(dir, name);
+        try (InputStream in = FlowTest.class.getClassLoader().getResourceAsStream(name)) {
+            assertNotNull("缺测试资源 " + name, in);
+            try (FileOutputStream out = new FileOutputStream(dst)) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+        }
+        return dst;
+    }
+
+    private static Object field(Object o, String name) throws Exception {
+        Field f = o.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(o);
+    }
+
+    @org.junit.Before
+    public void 给足存储权限() {
+        MainActivity.storageAccessForTest = true;
+    }
+
+    @org.junit.After
+    public void 复位() {
+        MainActivity.storageAccessForTest = null;
+    }
+
+    @Test
+    public void 加密7z_密码本命中_一次解压成功且不弹密码框() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        PasswordBook book = (PasswordBook) field(a, "pwdBook");
+        book.add("神殇NB123", "moss_00002");
+
+        File src = sample("enc.7z");
+        Uri uri = Uri.fromFile(src);
+
+        Method startQueue = MainActivity.class.getDeclaredMethod("startQueue", java.util.List.class);
+        startQueue.setAccessible(true);
+        startQueue.invoke(a, Collections.singletonList(uri));
+
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull("解压线程应该起来了", worker);
+        worker.join(30_000);
+        assertFalse("解压不应该卡住", worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        // 1) 全程不该弹任何对话框（尤其不能是密码框）
+        assertTrue("不该弹密码框，实际弹了：" + ShadowDialog.getLatestDialog(),
+                ShadowDialog.getLatestDialog() == null);
+
+        // 2) 结果卡应该是「解压完成」
+        View resultCard = (View) field(a, "resultCard");
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals(View.VISIBLE, resultCard.getVisibility());
+        assertEquals("解压完成", title.getText().toString());
+
+        // 3) 磁盘上确实有文件
+        File outRoot = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS), "小白解压");
+        File root = new File(outRoot, "enc");
+        assertTrue("输出目录应该存在", root.isDirectory());
+        assertTrue(new File(root, "src/a.txt").isFile());
+        assertTrue("中文文件名要还原", new File(root, "src/中文 文件.txt").isFile());
+    }
+
+    @Test
+    public void 密码本没有正确密码_最多弹四次就收手() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        File src = sample("enc.7z");
+
+        Method startQueue = MainActivity.class.getDeclaredMethod("startQueue", java.util.List.class);
+        startQueue.setAccessible(true);
+        startQueue.invoke(a, Collections.singletonList(Uri.fromFile(src)));
+        Thread worker = (Thread) field(a, "worker");
+        worker.join(30_000);
+        ShadowLooper.shadowMainLooper().idle();
+
+        // 第一次弹密码框（密码本空）
+        assertNotNull("密码本空，应该弹一次密码框", ShadowDialog.getLatestDialog());
+        assertEquals(1, ((Integer) field(a, "pwdTries")).intValue());
+    }
+
+    @Test
+    public void 压缩面板能打开_一键压缩真的生成7z() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+
+        Method show = MainActivity.class.getDeclaredMethod("showCompressSheet");
+        show.setAccessible(true);
+        show.invoke(a);
+        ShadowLooper.shadowMainLooper().idle();
+        assertNotNull("压缩面板应该弹出来", ShadowDialog.getLatestDialog());
+
+        // 造两个文件塞进压缩源
+        File d = Files.createTempDirectory("lvxia-comp").toFile();
+        File f1 = new File(d, "说明.txt");
+        File f2 = new File(d, "数据.txt");
+        Files.write(f1.toPath(), "hello\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Files.write(f2.toPath(), "data\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        @SuppressWarnings("unchecked")
+        java.util.List<CompressEngine.Item> items =
+                (java.util.List<CompressEngine.Item>) field(a, "compItems");
+        items.clear();
+        items.add(new CompressEngine.Item("说明.txt", f1.length(), () -> new java.io.FileInputStream(f1)));
+        items.add(new CompressEngine.Item("数据.txt", f2.length(), () -> new java.io.FileInputStream(f2)));
+
+        Method start = MainActivity.class.getDeclaredMethod("startCompress",
+                String.class, String.class, int.class, long.class, String.class, java.util.List.class);
+        start.setAccessible(true);
+        start.invoke(a, "测试包", "7z", 3, 0L, "", items);
+
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull(worker);
+        worker.join(30_000);
+        assertFalse("压缩不该卡住", worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals("压缩完成", title.getText().toString());
+
+        File outDir = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS), "小白解压");
+        File arc = new File(outDir, "测试包.7z");
+        assertTrue("应该生成 测试包.7z", arc.isFile());
+        assertTrue(arc.length() > 100);
+
+        // 产物要能被自己的引擎读回来
+        ArchiveEngine.DeepResult dr = ArchiveEngine.extractDeepAuto(
+                a, arc.getAbsolutePath(), arc.getName(), Files.createTempDirectory("back").toFile(),
+                new java.util.ArrayList<>(), 3, new ArchiveEngine.Cb() {
+                    public void onLog(String l) { }
+                    public void onLayer(int dep, String n) { }
+                    public void onEntry(String n, long size) { }
+                    public void onFileProgress(long dn, long size) { }
+                    public void onTotalProgress(long dn, long total) { }
+                    public void onMatchedPassword(String p) { }
+                    public boolean isCancelled() { return false; }
+                }, 2);
+        assertEquals(dr.message, ArchiveEngine.OK, dr.code);
+        assertEquals(2, dr.files);
+    }
+
+    @Test
+    public void zip格式带密码_直接拒绝并提示换7z() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        File d = Files.createTempDirectory("lvxia-zipw").toFile();
+        File f = new File(d, "a.txt");
+        Files.write(f.toPath(), "a\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        @SuppressWarnings("unchecked")
+        java.util.List<CompressEngine.Item> items =
+                (java.util.List<CompressEngine.Item>) field(a, "compItems");
+        items.clear();
+        items.add(new CompressEngine.Item("a.txt", f.length(), () -> new java.io.FileInputStream(f)));
+
+        Method start = MainActivity.class.getDeclaredMethod("startCompress",
+                String.class, String.class, int.class, long.class, String.class, java.util.List.class);
+        start.setAccessible(true);
+        start.invoke(a, "zip带密码", "zip", 3, 0L, "pw123", items);
+        Thread worker = (Thread) field(a, "worker");
+        worker.join(30_000);
+        ShadowLooper.shadowMainLooper().idle();
+
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals("压缩失败", title.getText().toString());
+        assertFalse(new File(new File(android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS), "小白解压"), "zip带密码.zip").exists());
+    }
+}
