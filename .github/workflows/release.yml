@@ -1,0 +1,71 @@
+name: 发布安装包与同步源码
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      TAG: v1.8.2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 同步完整源码到仓库
+        run: |
+          set -e
+          mkdir -p desktop android
+          curl -fsSL --retry 3 -o /tmp/desktop-src.zip 'https://aka.doubaocdn.com/s/ivTQGVPZqF'
+          curl -fsSL --retry 3 -o /tmp/android-src.zip 'https://aka.doubaocdn.com/s/060fMrQXtA'
+          unzip -q /tmp/desktop-src.zip -d /tmp/desktop-src
+          SRC=$(find /tmp/desktop-src -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          cp -a "$SRC"/. desktop/
+          unzip -q /tmp/android-src.zip -d /tmp/android-src
+          cp -a /tmp/android-src/. android/
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -f desktop android
+          if ! git diff --cached --quiet; then
+            git commit -m 'chore: 同步完整源码 [skip ci]'
+            git push
+          fi
+
+      - name: 下载安装包
+        run: |
+          set -e
+          mkdir -p dist
+          curl -fsSL --retry 3 -o 'dist/小白解压-Windows-10-11-x64.exe' 'https://aka.doubaocdn.com/s/BYOqNG0Qip'
+          curl -fsSL --retry 3 -o 'dist/小白解压-Windows-7-x64.exe' 'https://aka.doubaocdn.com/s/YiyQiT7uI9'
+          curl -fsSL --retry 3 -o 'dist/小白解压-Linux-x86_64.tar.gz' 'https://aka.doubaocdn.com/s/FRtuE6u4uf'
+          curl -fsSL --retry 3 -o 'dist/小白解压-Android-手机版.apk' 'https://aka.doubaocdn.com/s/rCa8j6FlSJ'
+          curl -fsSL --retry 3 -o 'dist/小白解压-Windows-源码.zip' 'https://aka.doubaocdn.com/s/ivTQGVPZqF'
+          curl -fsSL --retry 3 -o 'dist/小白解压-Android-源码.zip' 'https://aka.doubaocdn.com/s/060fMrQXtA'
+          curl -fsSL --retry 3 -o 'dist/小白解压-使用说明-Windows.txt' 'https://aka.doubaocdn.com/s/viB3Z2GluY'
+          curl -fsSL --retry 3 -o 'dist/小白解压-使用说明-Android.txt' 'https://aka.doubaocdn.com/s/dmsGsujfTZ'
+          curl -fsSL --retry 3 -o 'dist/小白解压-测试报告-Android.txt' 'https://aka.doubaocdn.com/s/2UGyc8UfZM'
+
+      - name: 生成校验文件
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title '小白解压 v1.8.2（Windows）/ v2.5.1（安卓）' \
+              --notes-file RELEASE_NOTES.md
+          fi

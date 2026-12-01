@@ -7,6 +7,20 @@
 
 当前版本：电脑版 **v1.8.2** / 手机版 **v2.5.1**
 
+## 下载（按设备选）
+
+去 [Releases 下载页](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/latest)，按文件名选：
+
+| 你的设备 | 下载文件 |
+| --- | --- |
+| Windows 10 / 11（64 位） | `小白解压-Windows-10-11-x64.exe` |
+| Windows 7（64 位） | `小白解压-Windows-7-x64.exe` |
+| Linux（64 位，实验版） | `小白解压-Linux-x86_64.tar.gz` |
+| 安卓手机 | `小白解压-Android-手机版.apk` |
+| 源码 | `小白解压-Windows-源码.zip` / `小白解压-Android-源码.zip` |
+
+Windows 版双击就能用，7-Zip 已内置；安卓版安装前先卸旧版；Linux 版解压后运行，需要图形桌面。
+
 ## 为什么做
 
 起初是因为 Bandizip 免费版的密码本只能存一个密码，多密码要付费。我觉得为这一个功能去付费没有必要，于是自己手搓了一个。
@@ -72,39 +86,21 @@
 - 电脑版：单页 + 底部三个大按钮；右上角一键切换浅色 / 暗色，选择会记住
 - 手机版：品牌头、卡片式布局、更大的主按钮；「关于」里写明了制作者、反馈与建议群和仓库地址
 
-## 目录结构（源码包内）
+## 目录结构
 
-仓库里只放说明和协议；完整可运行源码在发布的两份 `源码.zip`（电脑版、手机版）里。
-
-电脑版 `源码.zip`：
 ```
-源码/
-├─ ui.py              单页界面 / 暗色模式
-├─ core.py            7-Zip 封装：列表、解压、压缩、密码本
-├─ treeutil.py        目录树与解压项计算
-├─ test_*.py          自动化测试
-├─ build.bat          Win10/11 打包（Python 3.13）
-├─ build-win7.bat     Win7 打包（Python 3.9 + PyInstaller 5.13.2）
-├─ assets/app.ico
-└─ bin/7z.exe、bin/7z.dll
+desktop/    电脑版（Python + Tkinter）
+android/    手机版（原生 Android / Java）
 ```
 
-手机版 `源码.zip`：
-```
-app/src/main/java/com/shenshang/lvxia/   原生 Java 源码
-app/src/main/res/                        布局 / 图标 / 资源
-app/src/test/java/com/shenshang/lvxia/   单元测试
-app/build.gradle                         版本与依赖
-```
-
-> `bin/7z.exe`、`bin/7z.dll`、`assets/app.ico` 是二进制资源，没有放进仓库；从发布的源码包取，或自己放一份 7-Zip 到该目录即可。
+完整可运行源码包在 Releases 的 `小白解压-Windows-源码.zip`、`小白解压-Android-源码.zip` 里；仓库里的 `desktop/`、`android/` 是同一份源码。
 
 ## 从源码运行 / 构建
 
-电脑版（解压 `源码.zip` 后进入 `源码` 目录）：
+电脑版：
 
 ```bat
-cd 源码
+cd desktop
 python -m pip install pyinstaller sv-ttk tkinterdnd2 lz4 zstandard
 python ui.py
 ```
@@ -122,9 +118,10 @@ python -m PyInstaller --noconfirm --clean -F -w --name "小白解压" ^
 
 Win7 版把 `python` 换成 `C:\Py39\python.exe`，并加 `--distpath dist_win7 --workpath build_win7`。
 
-手机版（解压 `源码.zip` 后进入工程根目录）：
+手机版：
 
 ```bash
+cd android
 gradle assembleRelease   # JDK 17 + SDK 34
 ```
 
@@ -133,6 +130,7 @@ gradle assembleRelease   # JDK 17 + SDK 34
 - rar 只能解、不能压（7-Zip 的能力边界）
 - Android 没有「打开文件夹」的标准接口，部分系统只会弹网盘；此时用应用内目录列表或复制路径
 - 手机版 APK 为 debug 签名，装之前先卸旧版
+- Linux 版是实验版，主要在 Ubuntu 22.04 x86_64 上验证
 
 ## 开源协议
 
