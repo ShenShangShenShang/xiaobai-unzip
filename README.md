@@ -5,6 +5,8 @@
 
 制作者：**神殇**　反馈与建议：**QQ 群 908745038**
 
+当前版本：电脑版 **v1.8.2** / 手机版 **v2.5.1**
+
 ## 为什么做
 
 起初是因为 Bandizip 免费版的密码本只能存一个密码，多密码要付费。我觉得为这一个功能去付费没有必要，于是自己手搓了一个。
@@ -29,7 +31,7 @@
 2. 把压缩包拖进窗口（也可以点「选择压缩包」，或把文件拖到 exe 图标上）。
 3. 想整包解开就点 **全解**；只想解一部分，就在列表里双击勾选，再点 **解压选中**。
 4. 要打包就点 **压缩**：添加文件/文件夹 → 选 7z 或 zip → 选档位、是否分卷、密码 → 开始。
-5. 结果默认落在 `Download/小白解压/`（或源文件旁，取决于入口）。
+5. 结果默认落在 `Download\小白解压\`（或源文件旁，取决于入口）。
 
 ### 手机版
 
@@ -65,7 +67,7 @@
 - 分卷：100MB / 500MB / 1GB / 4GB / 10GB
 - 可选密码（7z 同时加密文件名 `-mhe=on`）
 
-### 界面（v1.8）
+### 界面
 
 - 电脑版：单页 + 底部三个大按钮；右上角一键切换浅色 / 暗色，选择会记住
 - 手机版：品牌头、卡片式布局、更大的主按钮；「关于」里写明了制作者、反馈与建议群和仓库地址
@@ -74,30 +76,35 @@
 
 仓库里只放说明和协议；完整可运行源码在发布的两份 `源码.zip`（电脑版、手机版）里。
 
+电脑版 `源码.zip`：
 ```
-.
-├─ desktop/           电脑版（Python + Tkinter）
-│  ├─ ui.py           单页界面 / 暗色模式
-│  ├─ core.py         7-Zip 封装：列表、解压、压缩、密码本
-│  ├─ treeutil.py     目录树与解压项计算
-│  ├─ test_*.py       自动化测试
-│  ├─ build.bat       Win10/11 打包（Python 3.13）
-│  └─ build-win7.bat  Win7 打包（Python 3.9 + PyInstaller 5.13.2）
-└─ android/           手机版（原生 Android，纯 Java）
-   ├─ app/src/main/java/com/shenshang/lvxia/
-   ├─ app/src/main/res/
-   ├─ app/src/test/java/com/shenshang/lvxia/
-   └─ app/build.gradle
+源码/
+├─ ui.py              单页界面 / 暗色模式
+├─ core.py            7-Zip 封装：列表、解压、压缩、密码本
+├─ treeutil.py        目录树与解压项计算
+├─ test_*.py          自动化测试
+├─ build.bat          Win10/11 打包（Python 3.13）
+├─ build-win7.bat     Win7 打包（Python 3.9 + PyInstaller 5.13.2）
+├─ assets/app.ico
+└─ bin/7z.exe、bin/7z.dll
 ```
 
-> `desktop/bin/7z.exe`、`desktop/bin/7z.dll`、`desktop/assets/app.ico` 是二进制资源，没有放进仓库；从发布的压缩包取，或自己放一份 7-Zip 到该目录即可。
+手机版 `源码.zip`：
+```
+app/src/main/java/com/shenshang/lvxia/   原生 Java 源码
+app/src/main/res/                        布局 / 图标 / 资源
+app/src/test/java/com/shenshang/lvxia/   单元测试
+app/build.gradle                         版本与依赖
+```
+
+> `bin/7z.exe`、`bin/7z.dll`、`assets/app.ico` 是二进制资源，没有放进仓库；从发布的源码包取，或自己放一份 7-Zip 到该目录即可。
 
 ## 从源码运行 / 构建
 
-电脑版：
+电脑版（解压 `源码.zip` 后进入 `源码` 目录）：
 
 ```bat
-cd desktop
+cd 源码
 python -m pip install pyinstaller sv-ttk tkinterdnd2 lz4 zstandard
 python ui.py
 ```
@@ -115,10 +122,9 @@ python -m PyInstaller --noconfirm --clean -F -w --name "小白解压" ^
 
 Win7 版把 `python` 换成 `C:\Py39\python.exe`，并加 `--distpath dist_win7 --workpath build_win7`。
 
-手机版：
+手机版（解压 `源码.zip` 后进入工程根目录）：
 
 ```bash
-cd android
 gradle assembleRelease   # JDK 17 + SDK 34
 ```
 
