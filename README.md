@@ -59,8 +59,9 @@
 ### Linux（实验版）
 
 ```bash
-tar -xzf XiaoBaiJieya-Linux-x86_64.tar.gz
-cd linux_pkg
+mkdir xiaobai-jieya
+tar -xzf XiaoBaiJieya-Linux-x86_64.tar.gz -C xiaobai-jieya
+cd xiaobai-jieya
 chmod +x XiaoBaiJieya-Linux-x86_64
 ./XiaoBaiJieya-Linux-x86_64
 ```
