@@ -1,20 +1,19 @@
 # 小白解压
 
-一个 Windows / Android 上的解压 + 压缩小工具。电脑版是 Python + Tkinter，手机版是原生 Android（纯 Java，不依赖第三方 UI 库）。
+> 给「不会解压的人」用的傻瓜式解压 / 压缩工具。电脑版 + 手机版。
+> **源码开放，但禁止商用**（PolyForm Noncommercial License 1.0.0）。
 
-> 制作者：**神殇**　反馈：**QQ 群 908745038**　仓库：<https://github.com/ShenShangShenShang/xiaobai-unzip>
+制作者：**神殇**　反馈与建议：**QQ 群 908745038**
 
 ## 为什么做
 
-起因很具体：群里总有人发一句「解压完打不开」。
+起初是因为 Bandizip 免费版的密码本只能存一个密码，多密码要付费。我觉得为这一个功能去付费没有必要，于是自己手搓了一个。
 
-拆开看就三种情况：
+人总是会在某个瞬间，明白自己生来是为什么而存在。于是我想到了那些不会解压缩的小白——他们不会解压，也不会压缩。
 
-1. 包里还套着包，只解了外面一层；
-2. 加密包，密码早就忘了 / 根本不知道是哪个；
-3. 后缀被网盘或聊天软件改坏（`.zip删除`、`.rar.lz4`、干脆没后缀），双击打不开。
+我想做一个傻瓜式的、适合小白的解压缩工具。以后做的东西，也尽量服务所有人，而不是少部分人。
 
-Bandizip 免费版的密码本只能存一条密码，手上几十个加密包就得反复手输。于是干脆自己写一个：**只干一件事——把包解开、把里面套的包也解开、密码记下来下次自动试。**
+所以特意加了多层嵌套解压和自适应纠正压缩包后缀名；压缩、解压尽可能单击化，减少按键次数和选择。
 
 ## 它是什么
 
@@ -30,7 +29,7 @@ Bandizip 免费版的密码本只能存一条密码，手上几十个加密包�
 2. 把压缩包拖进窗口（也可以点「选择压缩包」，或把文件拖到 exe 图标上）。
 3. 想整包解开就点 **全解**；只想解一部分，就在列表里双击勾选，再点 **解压选中**。
 4. 要打包就点 **压缩**：添加文件/文件夹 → 选 7z 或 zip → 选档位、是否分卷、密码 → 开始。
-5. 结果默认落在 `Download\小白解压\`（或源文件旁，取决于入口）。
+5. 结果默认落在 `Download/小白解压/`（或源文件旁，取决于入口）。
 
 ### 手机版
 
@@ -68,40 +67,47 @@ Bandizip 免费版的密码本只能存一条密码，手上几十个加密包�
 
 ### 界面（v1.8）
 
-- 电脑版：取消「解压 / 压缩」页签，改成单页 + 底部三个大按钮；右上角一键切换浅色 / 暗色，选择会记住
-- 手机版：品牌头、卡片式布局、更大的主按钮；「关于」里写明了制作者、反馈群和仓库地址
+- 电脑版：单页 + 底部三个大按钮；右上角一键切换浅色 / 暗色，选择会记住
+- 手机版：品牌头、卡片式布局、更大的主按钮；「关于」里写明了制作者、反馈与建议群和仓库地址
 
-## 目录结构
+## 目录结构（源码包内）
+
+仓库里只放说明和协议；完整可运行源码在发布的两份 `源码.zip`（电脑版、手机版）里。
 
 ```
-源码/
-├─ ui.py              电脑版界面（单页 / 暗色模式）
-├─ core.py            7-Zip 封装：列表、解压、压缩、密码本
-├─ treeutil.py        目录树与解压项计算
-├─ test_*.py          自动化测试
-├─ assets/app.ico     图标
-├─ bin/7z.exe 7z.dll  内置 7-Zip 引擎
-├─ build.bat          Win10/11 打包（Python 3.13）
-└─ build-win7.bat     Win7 打包（Python 3.9 + PyInstaller 5.13.2）
+.
+├─ desktop/           电脑版（Python + Tkinter）
+│  ├─ ui.py           单页界面 / 暗色模式
+│  ├─ core.py         7-Zip 封装：列表、解压、压缩、密码本
+│  ├─ treeutil.py     目录树与解压项计算
+│  ├─ test_*.py       自动化测试
+│  ├─ build.bat       Win10/11 打包（Python 3.13）
+│  └─ build-win7.bat  Win7 打包（Python 3.9 + PyInstaller 5.13.2）
+└─ android/           手机版（原生 Android，纯 Java）
+   ├─ app/src/main/java/com/shenshang/lvxia/
+   ├─ app/src/main/res/
+   ├─ app/src/test/java/com/shenshang/lvxia/
+   └─ app/build.gradle
 ```
 
-手机版工程在 `安卓版/` 里另附源码 zip。
+> `desktop/bin/7z.exe`、`desktop/bin/7z.dll`、`desktop/assets/app.ico` 是二进制资源，没有放进仓库；从发布的压缩包取，或自己放一份 7-Zip 到该目录即可。
 
 ## 从源码运行 / 构建
 
 电脑版：
 
 ```bat
+cd desktop
 python -m pip install pyinstaller sv-ttk tkinterdnd2 lz4 zstandard
 python ui.py
 ```
 
-打包单文件 exe（在 `源码` 目录下）：
+打包单文件 exe：
 
 ```bat
 python -m PyInstaller --noconfirm --clean -F -w --name "小白解压" ^
-  --icon "assets\app.ico" ^
-  --add-binary "bin\7z.exe;bin" --add-binary "bin\7z.dll;bin" ^
+  --icon "assets/app.ico" ^
+  --add-binary "bin/7z.exe;bin" --add-binary "bin/7z.dll;bin" ^
   --collect-all tkinterdnd2 --collect-all sv_ttk ^
   --hidden-import lz4.frame --hidden-import lz4.block --hidden-import zstandard ^
   ui.py
@@ -109,7 +115,12 @@ python -m PyInstaller --noconfirm --clean -F -w --name "小白解压" ^
 
 Win7 版把 `python` 换成 `C:\Py39\python.exe`，并加 `--distpath dist_win7 --workpath build_win7`。
 
-手机版：Android Studio 打开工程，或 `gradle assembleRelease`（JDK 17 + SDK 34）。
+手机版：
+
+```bash
+cd android
+gradle assembleRelease   # JDK 17 + SDK 34
+```
 
 ## 已知限制
 
@@ -117,6 +128,14 @@ Win7 版把 `python` 换成 `C:\Py39\python.exe`，并加 `--distpath dist_win7 
 - Android 没有「打开文件夹」的标准接口，部分系统只会弹网盘；此时用应用内目录列表或复制路径
 - 手机版 APK 为 debug 签名，装之前先卸旧版
 
-## 反馈
+## 开源协议
 
-有 bug 或建议，加 QQ 群 **908745038**。
+本项目源码开放，但**禁止任何商业用途**，协议为 [PolyForm Noncommercial License 1.0.0](LICENSE)。
+
+- 允许：个人学习、研究、修改、非商业分享（需保留署名与本协议）
+- 禁止：售卖、付费分发、集成进商业产品或商业服务、用本项目提供收费服务
+- 商业授权：联系作者（QQ 群 908745038）
+
+## 反馈与建议
+
+有 bug、建议或想加功能，加 QQ 群 **908745038**。
