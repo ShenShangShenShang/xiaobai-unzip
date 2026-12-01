@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+build/
+dist/
+dist_win7/
+build_win7/
+.settings/
+settings.json
+app/build/
+.gradle/
+*.apk
+*.exe
