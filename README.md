@@ -12,14 +12,14 @@
 
 | 你的设备 | 下载这个文件 |
 | --- | --- |
-| Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-10-11-x64.exe)** |
+| Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/XiaoBaiJieya-Windows-10-11-x64.exe)** |
 | Windows 7（64 位） | **[XiaoBaiJieya-Windows-7-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-7-x64.exe)** |
-| Linux（64 位） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
-| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Android.apk)** |
-| Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Manual-Windows.txt) |
-| 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Manual-Android.txt) |
-| 安卓测试报告 | [XiaoBaiJieya-TestReport-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-TestReport-Android.txt) |
-| 文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/SHA256SUMS.txt) |
+| Linux（64 位） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
+| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/XiaoBaiJieya-Android.apk)** |
+| Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/XiaoBaiJieya-Manual-Windows.txt) |
+| 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/XiaoBaiJieya-Manual-Android.txt) |
+| 安卓测试报告 | [XiaoBaiJieya-TestReport-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/XiaoBaiJieya-TestReport-Android.txt) |
+| 文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.0/SHA256SUMS.txt) |
 
 - **Windows 版**：单文件 exe，7-Zip 已内置，下载后双击就能用，不用另装任何东西。
 - **安卓版**：debug 签名，安装前先卸载旧版本。
