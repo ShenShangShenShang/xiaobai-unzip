@@ -305,6 +305,47 @@ public final class CompressEngine {
         return out;
     }
 
+    /** 直接拿本地 File（输出记录/分享时用），文件夹递归展开，保留顶层名字。 */
+    public static List<Item> fromFiles(List<File> roots) {
+        List<Item> out = new ArrayList<>();
+        if (roots == null) return out;
+        for (File root : roots) {
+            if (root == null || !root.exists()) continue;
+            if (root.isDirectory()) {
+                walkFile(root, root.getName(), out, 0);
+            } else {
+                String name = root.getName();
+                if (name == null || name.isEmpty()) name = "文件" + out.size();
+                // 多选时重名会互相覆盖，给后面的同名文件补序号
+                String arc = name;
+                for (int i = 2; i < 1000 && hasArcName(out, arc); i++) arc = name + "(" + i + ")";
+                final File f = root;
+                out.add(new Item(arc, f.length(), () -> new FileInputStream(f)));
+            }
+        }
+        return out;
+    }
+
+    private static boolean hasArcName(List<Item> items, String name) {
+        for (Item it : items) if (it.arcName.equals(name)) return true;
+        return false;
+    }
+
+    private static void walkFile(File dir, String prefix, List<Item> out, int depth) {
+        if (depth > 16) return;
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File f : kids) {
+            String arc = prefix + "/" + f.getName();
+            if (f.isDirectory()) {
+                walkFile(f, arc, out, depth + 1);
+            } else if (f.length() >= 0) {
+                final File file = f;
+                out.add(new Item(arc, file.length(), () -> new FileInputStream(file)));
+            }
+        }
+    }
+
     private static void walk(Context ctx, Uri treeUri, String docId, String prefix,
                              List<Item> out, int depth) throws Exception {
         if (depth > 12) return;

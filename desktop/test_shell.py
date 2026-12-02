@@ -84,13 +84,17 @@ made.append(("tar 打包", p))
 
 # cab 压缩柜（Windows 自带 makecab 生成，走 7z 兜底）
 p = os.path.join(WORK, "套了cab.zip.cab")
-mk = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "makecab.exe")
-r = subprocess.run([mk, "/D", "CompressionType=LZX", "/D", "CompressionMemory=21",
-                    base_zip, p], capture_output=True)
+if os.name == "nt":
+    mk = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "makecab.exe")
+    r = subprocess.run([mk, "/D", "CompressionType=LZX", "/D", "CompressionMemory=21",
+                        base_zip, p], capture_output=True)
+else:
+    mk = shutil.which("gcab")
+    r = subprocess.run([mk, "-c", p, base_zip], capture_output=True) if mk else None
 if os.path.exists(p) and os.path.getsize(p) > 0:
     made.append(("CAB 压缩柜", p))
 else:
-    print("makecab 生成失败，跳过")
+    print("CAB 生成失败，跳过")
 
 # 双层嵌套：xz → tar → zip
 p = os.path.join(WORK, "双层.xz.tar.zip.xz")

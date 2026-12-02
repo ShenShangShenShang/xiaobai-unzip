@@ -1,8 +1,10 @@
 # 小白解压
 
-> 给「不会解压的人」用的傻瓜式解压 / 压缩工具。电脑版 + 手机版。
+> 给「不会解压的人」用的傻瓜式解压 / 压缩工具。电脑版 + 手机版 + Linux 版。
 > **源码开放，但禁止商用**（PolyForm Noncommercial License 1.0.0）。
 > 制作者：**神殇**　反馈与建议：**QQ 群 908745038**
+>
+> 当前版本：电脑版 **v1.8.2** / 安卓版 **v2.7.0** / Linux **v1.8.2**
 
 ## 下载（按设备选）
 
@@ -12,7 +14,7 @@
 | --- | --- |
 | Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-10-11-x64.exe)** |
 | Windows 7（64 位） | **[XiaoBaiJieya-Windows-7-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-7-x64.exe)** |
-| Linux（64 位，实验版） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
+| Linux（64 位） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
 | 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Android.apk)** |
 | Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Manual-Windows.txt) |
 | 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Manual-Android.txt) |
@@ -21,7 +23,7 @@
 
 - **Windows 版**：单文件 exe，7-Zip 已内置，下载后双击就能用，不用另装任何东西。
 - **安卓版**：debug 签名，安装前先卸载旧版本。
-- **Linux 版**：实验版，在 Ubuntu 22.04 x86_64 上打包。解压后运行 `XiaoBaiJieya-Linux-x86_64`；如果没有执行权限，先在终端执行 `chmod +x XiaoBaiJieya-Linux-x86_64`。其他发行版可能需要补依赖。
+- **Linux 版**：在 Ubuntu 22.04 x86_64 实机构建，内置静态 7zz。解压后运行 `XiaoBaiJieya-Linux-x86_64`；如果没有执行权限，先在终端执行 `chmod +x XiaoBaiJieya-Linux-x86_64`。其他发行版可能需要补 glibc/Tk 依赖。
 
 ## 为什么做
 
@@ -37,7 +39,7 @@
 
 - **电脑版**：单页界面。拖一个包进来，底下就三个大按钮：`全解` / `解压选中` / `压缩`。可切暗色模式。
 - **手机版**：点「选择压缩包」，或从 QQ / 微信 / 浏览器里「用其他应用打开」直接选它；同样支持压缩、分卷、密码本。
-- 双端功能对齐：解压、递归剥壳、密码本轮询、7z/zip 压缩、三档压缩、分卷、加密。
+- 三端功能对齐：解压、递归剥壳、密码本轮询、7z/zip 压缩、三档压缩、分卷、加密。
 
 ## 怎么用
 
@@ -56,7 +58,7 @@
 3. 解压完在结果卡里点「打开文件夹」；系统认不出文件管理器时，会给出可复制的路径 / 内嵌目录列表。
 4. 要压缩点 **新建压缩包（打包）**：添加文件或文件夹 → 格式 / 档位 / 分卷 / 密码 → 开始。
 
-### Linux（实验版）
+### Linux
 
 ```bash
 mkdir xiaobai-jieya
@@ -110,7 +112,8 @@ chmod +x XiaoBaiJieya-Linux-x86_64
 │  ├─ treeutil.py     目录树与解压项计算
 │  ├─ test_*.py       自动化测试
 │  ├─ build.bat       Win10/11 打包（Python 3.13）
-│  └─ build-win7.bat  Win7 打包（Python 3.9 + PyInstaller 5.13.2）
+│  ├─ build-win7.bat  Win7 打包（Python 3.9 + PyInstaller 5.13.2）
+│  └─ build-linux.sh Linux x86_64 打包（系统 Python 3.10 + 静态 7zz）
 └─ android/           手机版（原生 Android，纯 Java）
    ├─ app/src/main/java/com/shenshang/lvxia/
    ├─ app/src/main/res/
@@ -155,7 +158,7 @@ gradle assembleRelease   # JDK 17 + SDK 34
 - rar 只能解、不能压（7-Zip 的能力边界）
 - Android 没有「打开文件夹」的标准接口，部分系统只会弹网盘；此时用应用内目录列表或复制路径
 - 手机版 APK 为 debug 签名，装之前先卸旧版
-- Linux 版为实验版，仅在 Ubuntu 22.04 x86_64 验证打包，其他发行版可能需要补依赖
+- Linux 版在 Ubuntu 22.04 x86_64 实机验证；其他发行版可能需要补 glibc/Tk 依赖
 
 ## 开源协议
 

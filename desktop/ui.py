@@ -3,6 +3,7 @@ ui.py — 小白解压
 界面：解压（浏览/选择性解压/密码轮询） / 压缩（三档/分卷/线程 n-1） / 密码本
 """
 import os
+import re
 import sys
 import threading
 import queue
@@ -33,8 +34,8 @@ except Exception:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core import (SevenZip, PasswordBook, LEVELS, VOLUMES, OK, ERR_PASSWORD,
-                  find_archives_in, out_dir_for, delete_with_volumes, split_volume,
-                  ProgressMapper, DirProgress, locate_entry)
+                  find_archives_in, out_dir_for, delete_with_volumes,
+                  DirProgress, locate_entry)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
 APP_TITLE = "小白解压"
@@ -136,7 +137,8 @@ class App:
         self.entries = []
         self.checked = set()
         self.dir_map = {}
-        self.tmpdirs = []
+        self._last_pwd_reason = ""
+        self._last_extract_error = ""
 
         # 压缩源
         self.sources = []
@@ -308,7 +310,6 @@ class App:
         sb.pack(side="left", fill="y")
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Double-1>", self._toggle_check)
-        self.tree.bind("<Button-1>", self._on_click_row)
 
         hint = ttk.Label(f, text="双击条目可勾选 / 取消；勾一个文件夹，就只解那个文件夹",
                          foreground=self.P["sub"])
@@ -321,8 +322,7 @@ class App:
         e = ttk.Entry(bot, textvariable=self.out_var, width=58)
         e.pack(side="left", padx=6)
         ttk.Button(bot, text="浏览", command=self.pick_outdir).pack(side="left")
-        self.btn_extract = ttk.Button(bot, text="解压选中", style="Accent.TButton", command=self.do_extract)
-        # 页内按钮不再显示，动作统一走底部三个大按钮；这个对象保留给 busy() 切状态
+        # 页内不再显示解压按钮，动作统一走底部三个大按钮
 
         # 两条进度：上面是总进度，下面是当前文件进度
         pf = ttk.Frame(f)
@@ -378,8 +378,12 @@ class App:
 
         ttk.Label(g, text="分卷").grid(row=0, column=4, sticky="w", padx=(0, 6))
         self.vol_var = tk.StringVar(value="不分卷")
-        ttk.Combobox(g, textvariable=self.vol_var, values=list(VOLUMES.keys()), width=10,
-                     state="readonly").grid(row=0, column=5, sticky="w")
+        self._last_vol = "不分卷"
+        self.vol_combo = ttk.Combobox(
+            g, textvariable=self.vol_var,
+            values=list(VOLUMES.keys()) + ["自定义…"], width=12, state="normal")
+        self.vol_combo.grid(row=0, column=5, sticky="w")
+        self.vol_combo.bind("<<<ComboboxSelected>>", self._on_vol_selected)
 
         g2 = ttk.Frame(f)
         g2.pack(fill="x", pady=(0, 8))
@@ -477,6 +481,8 @@ class App:
         raw = (event.data or "").strip()
         if not raw:
             return
+        # Windows 路径里的反斜杠会被 Tcl 当成转义符，先统一成正斜杠再拆列表
+        raw = raw.replace("\\", "/")
         try:
             paths = list(self.root.tk.splitlist(raw))
         except Exception:
@@ -513,7 +519,7 @@ class App:
         st = "disabled" if on else "normal"
 
         def _do():
-            for name in ("btn_extract", "btn_zip", "btn_all", "btn_part", "btn_compress"):
+            for name in ("btn_zip", "btn_all", "btn_part", "btn_compress"):
                 w = getattr(self, name, None)
                 if w is not None:
                     try:
@@ -607,13 +613,14 @@ class App:
             self.log(f"  待解 {os.path.basename(p)}")
         if len(self.batch) > 6:
             self.log(f"  …… 另外 {len(self.batch) - 6} 个")
-        pass  # 单页界面，不用切页
 
     def _batch_worker(self, paths):
         n = len(paths)
         ok_n = 0
         fails = []
         for i, p in enumerate(paths, 1):
+            self._last_pwd_reason = ""
+            self._last_extract_error = ""
             self._push_progress("total", int((i - 1) / n * 100),
                                 f"{i}/{n}  {os.path.basename(p)[:16]}")
             self._push_progress("cur", 0, "")
@@ -622,7 +629,7 @@ class App:
             if res["code"] == ERR_PASSWORD:
                 pwd = self._ask_pwd_loop(p)
                 if pwd is None:
-                    fails.append((p, "没提供密码"))
+                    fails.append((p, self._last_pwd_reason or "没提供密码"))
                     continue
                 res = self.sz.smart_open(p, [pwd])
             if res["code"] != OK:
@@ -636,7 +643,7 @@ class App:
             if got:
                 ok_n += 1
             else:
-                fails.append((p, "解压失败"))
+                fails.append((p, self._last_extract_error or "解压失败"))
 
         self._push_progress("total", 100, "完成")
         self._push_progress("cur", 100, "完成")
@@ -655,29 +662,36 @@ class App:
         self.msg_q.put(done)
 
     def _ask_pwd_loop(self, archive):
-        """工作线程里问密码，最多 3 次；返回可用密码或 None"""
-        for attempt in range(3):
-            tip = (f"密码本里没有能解开的密码。\n"
-                   f"请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
-                   f"{os.path.basename(archive)}") if attempt == 0 \
-                else f"密码不对，再试一次（第 {attempt + 1}/3 次）：\n\n{os.path.basename(archive)}"
-            np = self._ask_pwd_from_worker(tip)
-            if np is None:
-                return None
-            np = np.strip()
-            if not np:
-                continue
-            r = self.sz.smart_open(archive, [np])
-            if r["code"] == OK:
-                if np not in self.book.ordered():
-                    self.book.add(np, "解压时手动输入")
-                self.book.hit(np)
-                self.book.save()
-                self.msg_q.put(self._refresh_pwd_tree_safe)
-                return np
-            if r["code"] != ERR_PASSWORD:
-                return None
+        """批量解压时只问一次密码；输错/取消只跳过当前包，返回可用密码或 None。"""
+        self._last_pwd_reason = ""
+        tip = ("密码本里没有能解开的密码。\n"
+               "请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
+               f"{os.path.basename(archive)}")
+        np = self._ask_pwd_from_worker(tip)
+        if np is None:
+            self._last_pwd_reason = "没有输入密码"
+            return None
+        np = np.strip()
+        if not np:
+            self._last_pwd_reason = "密码为空"
+            return None
+        r = self.sz.smart_open(archive, [np])
+        if r["code"] == OK:
+            self._remember_password(np)
+            self.msg_q.put(self._refresh_pwd_tree_safe)
+            return np
+        self._last_pwd_reason = ("密码不正确" if r["code"] == ERR_PASSWORD
+                                 else f"解压失败（错误码 {r['code']}）")
         return None
+
+    def _remember_password(self, pwd):
+        """把成功使用的密码记进密码本，返回它是否本来就在本里。"""
+        existed = pwd in self.book.ordered()
+        if not existed:
+            self.book.add(pwd, "解压时手动输入")
+        self.book.hit(pwd)
+        self.book.save()
+        return existed
 
     def open_archive(self, path: str):
         self.batch = []          # 单包流程，退出批量模式
@@ -708,11 +722,14 @@ class App:
             self.book.hit(self.password)
         self.msg_q.put(lambda: self._open_ok(res))
 
-    def _open_ok(self, res):
+    def _open_meta(self, res):
         fmt = res.get("real_format") or os.path.splitext(self.archive)[1].lstrip(".") or "未知"
-        self.cur_fmt = fmt
         mode = {"direct": "直接识别", "renamed": "改名重试成功",
                 "unwrapped": "已剥壳"}.get(res["mode"], "已识别")
+        return fmt, mode
+
+    def _open_ok(self, res):
+        fmt, mode = self._open_meta(res)
         if self.password:
             pwd = f"密码：{self.password}"
         elif res.get("encrypted"):
@@ -724,14 +741,10 @@ class App:
         self._fill_tree(self.entries)
         self.out_var.set(default_out_dir(self.archive, self.entries))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，{len(self.entries)} 项，{pwd}")
-        pass  # 单页界面，不用切页
 
     def _open_locked(self, res):
         """表头加密，内容暂时看不到，但照样可以点解压"""
-        fmt = res.get("real_format") or os.path.splitext(self.archive)[1].lstrip(".") or "未知"
-        self.cur_fmt = fmt
-        mode = {"direct": "直接识别", "renamed": "改名重试成功",
-                "unwrapped": "已剥壳"}.get(res["mode"], "已识别")
+        fmt, mode = self._open_meta(res)
         self.status_lbl.configure(
             text=f"格式 {fmt} · {mode} · 加密包 · 需要密码（内容暂时看不到）",
             foreground="#b7791f")
@@ -739,7 +752,6 @@ class App:
         self.out_var.set(default_out_dir(self.archive, []))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，"
                  f"文件名也被加密了，点「全解」时会让你输入密码")
-        pass  # 单页界面，不用切页
 
     def _open_failed(self, res):
         # 别让上一个包的内容留在界面上误导人
@@ -763,9 +775,6 @@ class App:
                 self.dir_map[iid] = is_dir
             except Exception:
                 pass
-
-    def _on_click_row(self, event):
-        pass
 
     def _toggle_check(self, event):
         iid = self.tree.identify_row(event.y)
@@ -857,6 +866,7 @@ class App:
         final_archives = set()
         self._push_progress("cur", 0, "")
         self._push_progress("total", 0, "开始")
+        is_batch = len(self.batch) > 1
 
         while cur and layer <= self.MAX_DEPTH:
             if layer > 1:
@@ -869,15 +879,16 @@ class App:
                 processed.add(arc)
                 dst = out if layer == 1 else out_dir_for(arc)
                 done_n = len(processed) - 1
-                is_batch = len(self.batch) > 1
                 if is_batch:
                     self._push_progress("total", int(done_n / max(total_n, 1) * 100),
                                         f"第 {layer} 层  {os.path.basename(arc)[:20]}")
                 # 进度换算都在 _extract_one_layer 内部做，别在外面再包一层
                 dual = self._mk_dual_progress(drive_total=not is_batch)
-                ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual)
+                ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual,
+                                                  show_fail=not is_batch)
                 if not ok:
-                    self.msg_q.put(lambda: self.busy(False))
+                    if show_done:
+                        self.msg_q.put(lambda: self.busy(False))
                     return False
                 self._push_progress("cur", 100, "完成")
                 if pwd:
@@ -921,8 +932,6 @@ class App:
             messagebox.showinfo("完成", f"已解压到：\n{out}\n\n最终 {n_files} 个文件{extra}")
         if show_done:
             self.msg_q.put(done_ok)
-        else:
-            self.msg_q.put(lambda: self.busy(False))
         return True
 
     def _pkg_uncompressed(self, archive):
@@ -951,8 +960,10 @@ class App:
                     pass
         return tot
 
-    def _extract_one_layer(self, archive, dst, items, progress=None):
+    def _extract_one_layer(self, archive, dst, items, progress=None, show_fail=True):
         """解一层。密码本没命中就弹框问用户，输对了自动存进密码本。返回 (成功?, 密码)"""
+        self._last_pwd_reason = ""
+        self._last_extract_error = ""
         os.makedirs(dst, exist_ok=True)
         total_bytes, ents = self._pkg_uncompressed(archive)
         base_size = self._dir_bytes(dst)   # 已有文件不算我们的进度
@@ -1018,46 +1029,47 @@ class App:
         finally:
             watcher.stop(final_pct=100)
 
-        for attempt in range(3):
-            if code != ERR_PASSWORD:
-                break
-            if attempt == 0:
-                tip = ("密码本里没有能解开的密码。\n"
-                       f"请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
-                       f"{os.path.basename(archive)}")
-            else:
-                tip = f"密码不对，再试一次（第 {attempt + 1}/3 次）：\n\n{os.path.basename(archive)}"
+        if code == ERR_PASSWORD:
+            tip = ("密码本里没有能解开的密码。\n"
+                   f"请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
+                   f"{os.path.basename(archive)}")
             newpwd = self._ask_pwd_from_worker(tip)
             if newpwd is None:
-                self.log("已取消输入密码，停止递归解压。")
+                self._last_pwd_reason = "没有输入密码"
+                self._last_extract_error = "没有输入密码"
+                self.log("已取消输入密码，跳过当前包。")
                 return False, None
             newpwd = newpwd.strip()
             if not newpwd:
-                continue
+                self._last_pwd_reason = "密码为空"
+                self._last_extract_error = "密码为空"
+                self.log("密码为空，跳过当前包。")
+                return False, None
             self.log(f"用输入的密码尝试解 {os.path.basename(archive)} …")
             code, msg = self.sz.extract(archive, dst, newpwd, items, on_7z)
             if code == OK:
                 pwd = newpwd
-                existed = newpwd in self.book.ordered()
-                if not existed:
-                    self.book.add(newpwd, "解压时手动输入")
-                self.book.hit(newpwd)
-                self.book.save()
+                existed = self._remember_password(newpwd)
                 self.log(f"密码正确，已{'更新' if existed else '存入'}密码本：{newpwd}")
-                break
+            elif code == ERR_PASSWORD:
+                self._last_pwd_reason = "密码不正确"
 
         if code == OK:
             self.log(f"   解出 {os.path.basename(archive)} → {dst}")
             return True, pwd
 
         warn = msg[-500:] if msg else "解压失败"
+        if not self._last_pwd_reason:
+            self._last_pwd_reason = f"解压失败（错误码 {code}）"
+        self._last_extract_error = self._last_pwd_reason
         self.log(f"   解不开 {os.path.basename(archive)}（code={code}）：{warn}")
 
-        def warn_box():
-            messagebox.showwarning(
-                "解压失败",
-                f"{os.path.basename(archive)} 解不开（错误码 {code}）\n\n{warn[:300]}")
-        self.msg_q.put(warn_box)
+        if show_fail:
+            def warn_box():
+                messagebox.showwarning(
+                    "解压失败",
+                    f"{os.path.basename(archive)} 解不开（错误码 {code}）\n\n{warn[:300]}")
+            self.msg_q.put(warn_box)
         return False, None
 
     def _ask_pwd_from_worker(self, tip):
@@ -1072,7 +1084,7 @@ class App:
                 ev.set()
 
         self.msg_q.put(ask)
-        ev.wait(900)
+        ev.wait()
         return box.get("pwd")
 
     def _refresh_pwd_tree_safe(self):
@@ -1114,6 +1126,28 @@ class App:
                                          filetypes=[("7z 压缩包", "*.7z"), ("zip 压缩包", "*.zip")])
         if p:
             self.out_file.set(p)
+
+    def _on_vol_selected(self, event=None):
+        val = self.vol_var.get()
+        if val == "自定义…":
+            text = simpledialog.askstring(
+                "自定义分卷", "输入每个分卷的大小，例如 200MB、1.5GB、512KB：",
+                initialvalue="200MB", parent=self.root)
+            if not text:
+                self.vol_var.set(getattr(self, "_last_vol", "不分卷"))
+                return
+            text = text.strip().upper().replace(" ", "")
+            m = re.match(r"^([0-9]+(?:\.[0-9]+)?)(KB|MB|GB)$", text)
+            if not m or float(m.group(1)) <= 0:
+                messagebox.showinfo("分卷大小不对", "请输入大于 0 的数值，并带 KB / MB / GB，例如 200MB、1.5GB。", parent=self.root)
+                self.vol_var.set(getattr(self, "_last_vol", "不分卷"))
+                return
+            key = "自定义 " + text
+            values = list(self.vol_combo["values"])
+            if key not in values:
+                self.vol_combo.configure(values=values + [key])
+            self.vol_var.set(key)
+        self._last_vol = self.vol_var.get()
 
     def do_compress(self):
         if not self.sources:
@@ -1254,7 +1288,7 @@ class App:
             pass
         for w in self.root.winfo_children():
             w.destroy()
-        for n in ("btn_extract", "btn_zip", "btn_all", "btn_part", "btn_compress",
+        for n in ("btn_zip", "btn_all", "btn_part", "btn_compress",
                   "log_text", "src_list", "pwd_tree", "theme_btn", "zip_bar",
                   "total_bar", "cur_bar"):
             if hasattr(self, n):
@@ -1324,8 +1358,10 @@ class App:
             return
         win, fr = self._new_dialog("关于 · 小白解压", 560, 540)
         self._about_win = win
+        plat = "Linux 版" if sys.platform.startswith("linux") else "电脑版"
+        core_name = "内置 7-Zip（7zz）" if sys.platform.startswith("linux") else "内置 7-Zip（7z.exe / 7z.dll）"
         ttk.Label(fr, text="小白解压", font=(UI_FONT, 20, "bold")).pack(anchor="w")
-        ttk.Label(fr, text="电脑版 · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
+        ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
             ("版本", "v1.8.2（单页 + 暗色模式）"),
@@ -1333,7 +1369,7 @@ class App:
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),
             ("开源协议", "禁止商用（PolyForm Noncommercial 1.0.0）"),
-            ("内核", "内置 7-Zip（7z.exe / 7z.dll）"),
+            ("内核", core_name),
         ]
         grid = ttk.Frame(fr)
         grid.pack(fill="x")

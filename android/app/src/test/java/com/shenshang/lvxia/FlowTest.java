@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Looper;
@@ -105,7 +106,7 @@ public class FlowTest {
     }
 
     @Test
-    public void 密码本没有正确密码_最多弹四次就收手() throws Exception {
+    public void 密码本没有正确密码_弹密码框后关闭不卡住() throws Exception {
         MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
         File src = sample("enc.7z");
 
@@ -113,12 +114,30 @@ public class FlowTest {
         startQueue.setAccessible(true);
         startQueue.invoke(a, Collections.singletonList(Uri.fromFile(src)));
         Thread worker = (Thread) field(a, "worker");
-        worker.join(30_000);
+        assertNotNull("解压线程应该起来", worker);
+        for (int i = 0; i < 100; i++) {
+            ShadowLooper.shadowMainLooper().idle();
+            Object pd = field(a, "passwordDialog");
+            if (pd instanceof AlertDialog && ((AlertDialog) pd).isShowing()) break;
+            Thread.sleep(50);
+        }
         ShadowLooper.shadowMainLooper().idle();
 
-        // 第一次弹密码框（密码本空）
-        assertNotNull("密码本空，应该弹一次密码框", ShadowDialog.getLatestDialog());
-        assertEquals(1, ((Integer) field(a, "pwdTries")).intValue());
+        // 密码本空 → 后台线程等待密码框，不能直接报失败
+        AlertDialog dlg = (AlertDialog) field(a, "passwordDialog");
+        assertNotNull("密码本空，应该弹密码框", dlg);
+        assertTrue("等待密码时线程应该还活着", worker.isAlive());
+
+        // 关闭弹窗等同“跳过” → 当前包记为失败，队列继续并结束
+        dlg.dismiss();
+        ShadowLooper.shadowMainLooper().idle();
+        worker.join(30_000);
+        assertFalse("关闭密码框后不应该卡住", worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        // 结束后才弹失败汇总
+        AlertDialog summary = (AlertDialog) ShadowDialog.getLatestDialog();
+        assertNotNull("应该弹失败汇总", summary);
     }
 
     @Test

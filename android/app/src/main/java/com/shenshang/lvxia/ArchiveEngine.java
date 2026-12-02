@@ -328,6 +328,8 @@ public final class ArchiveEngine {
         public int files = 0;
         public long bytes = 0;
         public String matchedPassword = "";
+        /** 这一轮真正新产生的顶层文件/文件夹，用来记输出历史。 */
+        public final List<File> outputs = new ArrayList<>();
     }
 
     /**
@@ -447,6 +449,12 @@ public final class ArchiveEngine {
         //noinspection ResultOfMethodCallIgnored
         root.mkdirs();
 
+        // 记一下解压前已有的顶层项，结束后只把新增的记进输出历史，
+        // 避免把输出目录里原来的文件也算成这次解出来的。
+        java.util.Set<String> before = new java.util.HashSet<>();
+        File[] beforeKids = root.listFiles();
+        if (beforeKids != null) for (File f : beforeKids) before.add(f.getName());
+
         if (cb != null) cb.onLayer(1, archiveName);
         int code = extractOneAuto(ctx, path, archiveName, root, pwd, cb);
         if (code != OK) {
@@ -498,6 +506,12 @@ public final class ArchiveEngine {
         long[] c = SevenZip.countTree(root);
         res.files = (int) c[0];
         res.bytes = c[1];
+        File[] afterKids = root.listFiles();
+        if (afterKids != null) {
+            for (File f : afterKids) {
+                if (!before.contains(f.getName())) res.outputs.add(f);
+            }
+        }
         if (res.code == 0 && res.files == 0) {
             res.code = ERR_OTHER;
             res.message = "解出来的东西是空的，这个包可能有问题";

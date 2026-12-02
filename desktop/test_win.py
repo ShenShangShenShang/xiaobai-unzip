@@ -1,4 +1,4 @@
-"""Windows 环境全功能测试：用内置 7z.exe 造包并验证每一类功能"""
+"""桌面版全功能测试：用当前 7z 引擎造包并验证每一类功能"""
 import os
 import shutil
 import subprocess
@@ -120,6 +120,8 @@ check("持久化+计数", pb2.items[0]["hits"] == 1, pb2.items)
 check("命中优先排序", pb2.ordered()[0] == "MyPwd2026")
 
 print("\n=== 13. rar 能力 ===")
-print("    内置 7z 23.01 支持解 rar/rar5，但不支持创建 rar（已按设计不提供）")
+r = subprocess.run([SZ.exe], capture_output=True, text=True)
+ver = next((ln.strip() for ln in r.stdout.splitlines() if ln.startswith("7-Zip")), "当前 7-Zip")
+print(f"    {ver}；支持解 rar/rar5，但不支持创建 rar（已按设计不提供）")
 
-print("\nWindows 功能测试结束。")
+print("\n桌面版功能测试结束。")

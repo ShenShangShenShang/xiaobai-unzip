@@ -49,7 +49,7 @@ print("\n=== 3. 默认输出目录 ===")
 check("普通包", default_out_dir("/a/b/movie.7z").endswith("movie"), default_out_dir("/a/b/movie.7z"))
 check("分卷包去掉 .001", default_out_dir("/a/b/movie.7z.001").endswith("movie"), default_out_dir("/a/b/movie.7z.001"))
 check("zip 分卷", default_out_dir("/a/b/x.zip.001").endswith("x"), default_out_dir("/a/b/x.zip.001"))
-check("无后缀文件", default_out_dir("/a/b/weird").endswith("weird"), default_out_dir("/a/b/weird"))
+check("无后缀文件", default_out_dir("/a/b/weird").endswith("weird_解压"), default_out_dir("/a/b/weird"))
 
 print("\n=== 4. 压缩输出建议 ===")
 check("7z 后缀", suggest_out_file("/a/b/photos.7z", "7z").endswith("photos.7z"))

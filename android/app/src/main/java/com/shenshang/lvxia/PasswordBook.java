@@ -18,6 +18,14 @@ public class PasswordBook {
 
     private static final String PREF = "lvxia_pwd";
     private static final String KEY = "list";
+    private static final String KEY_SEEDED = "seed_default_v1";
+    private static final String KEY_SHARE_MODE = "share_default_mode";
+    private static final String KEY_SHARE_PWD = "share_default_pwd";
+
+    /** 分享默认模式：-1 每次询问，0 直接分享，1 加密分享 */
+    public static final int SHARE_ASK = -1;
+    public static final int SHARE_PLAIN = 0;
+    public static final int SHARE_ENCRYPT = 1;
 
     public static class Item {
         public String pwd;
@@ -92,5 +100,35 @@ public class PasswordBook {
 
     public synchronized void hit(String pwd) {
         add(pwd, "");
+    }
+
+    /**
+     * 首次安装/首次升级时把默认密码放进密码本。
+     * 只做一次；用户自己删掉后不会强行再加回来。
+     */
+    public synchronized void ensureSeed(String pwd, String note) {
+        if (sp.getBoolean(KEY_SEEDED, false)) return;
+        add(pwd, note);
+        sp.edit().putBoolean(KEY_SEEDED, true).apply();
+    }
+
+    public synchronized int shareMode() {
+        return sp.getInt(KEY_SHARE_MODE, SHARE_ASK);
+    }
+
+    public synchronized String sharePassword() {
+        return sp.getString(KEY_SHARE_PWD, "");
+    }
+
+    /** mode: SHARE_ASK / SHARE_PLAIN / SHARE_ENCRYPT */
+    public synchronized void setShareMode(int mode, String pwd) {
+        SharedPreferences.Editor e = sp.edit().putInt(KEY_SHARE_MODE, mode);
+        if (mode == SHARE_ENCRYPT) e.putString(KEY_SHARE_PWD, pwd == null ? "" : pwd);
+        else e.remove(KEY_SHARE_PWD);
+        e.apply();
+    }
+
+    public synchronized void clearShareMode() {
+        sp.edit().remove(KEY_SHARE_MODE).remove(KEY_SHARE_PWD).apply();
     }
 }

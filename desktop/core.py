@@ -2,6 +2,7 @@
 core.py — 7z 引擎封装（解压/压缩/浏览/密码轮询/伪装识别）
 基于 hxz393/BrutalityExtractor 的 7z 调用方式与错误码判定逻辑改写。
 """
+import json
 import os
 import re
 import shutil
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, List, Dict
 
 # ---------------------------------------------------------------- 常量
@@ -45,10 +46,6 @@ SHELL_NAMES = {
     "cab": "CAB 压缩柜",
 }
 
-# 7-Zip 自己能解、但打开只显示单个文件的「单流容器」后缀
-SINGLE_STREAM_EXTS = {".gz", ".gzip", ".bz2", ".xz", ".lzma", ".z", ".cab",
-                      ".tar", ".tgz", ".tbz2", ".txz", ".lz4", ".zst"}
-
 LEVELS = {
     "仅储存": "-mx0",
     "快速压缩": "-mx3",
@@ -63,6 +60,24 @@ VOLUMES = {
     "4GB": "-v4g",
     "10GB": "-v10g",
 }
+
+
+def volume_arg(volume_key: str):
+    """固定档位直接映射；「自定义 200MB / 1.5GB / 512KB」转成 7z 参数。"""
+    if not volume_key or volume_key == "不分卷":
+        return None
+    if volume_key in VOLUMES:
+        return VOLUMES[volume_key]
+    m = re.match(r"自定义\s*([0-9]+(?:\.[0-9]+)?)\s*(KB|MB|GB)", str(volume_key).strip().upper())
+    if not m:
+        return None
+    number, unit = m.group(1), m.group(2)
+    try:
+        if float(number) <= 0:
+            return None
+    except ValueError:
+        return None
+    return f"-v{number}{unit[0].lower()}"
 
 # 7z 返回码语义（本工具内部使用）
 OK = 0
@@ -122,47 +137,6 @@ def run_7z(exe: str, args: List[str], timeout: int = 900) -> subprocess.Complete
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, -9, b"", b"timeout")
-
-
-class ProgressMapper:
-    """7z 只报「整包」百分比。这里把它换算成「当前文件」的百分比。
-
-    做法：解压前先知道每个条目多大、总多大，7z 给的整包百分比乘以总量
-    就是「已经处理了多少字节」，再跟当前文件在包里的起点比，就得到
-    这个文件自己解到几成了。
-    """
-
-    def __init__(self, entries, cb):
-        self.cb = cb
-        self.starts = {}
-        self.total = 0
-        for e in entries or []:
-            if getattr(e, "is_dir", False):
-                continue
-            raw = (getattr(e, "path", "") or "").replace("\\", "/").lstrip("./")
-            if not raw:
-                continue
-            sz = max(0, int(getattr(e, "size", 0) or 0))
-            span = (self.total, sz)
-            self.starts[raw] = span
-            self.starts.setdefault(os.path.basename(raw), span)
-            self.total += sz
-
-    def __call__(self, pct, name=""):
-        pct = max(0, min(100, int(pct)))
-        key = (name or "").replace("\\", "/").lstrip("./")
-        st, sz = self.starts.get(key, (None, None))
-        if st is None and key:
-            st, sz = self.starts.get(os.path.basename(key), (None, None))
-        if st is None or not sz:
-            cur = pct
-        else:
-            done = self.total * pct / 100.0
-            cur = int(max(0, min(100, (done - st) / sz * 100)))
-        try:
-            self.cb(pct, cur, os.path.basename(key) if key else "")
-        except Exception:
-            pass
 
 
 def locate_entry(seq, got: int):
@@ -554,8 +528,9 @@ class SevenZip:
             if not enc_entries:
                 return OK, "", entries, "无需密码"
             # 有加密条目：列目录不要密码，但解压要。
-            # 拿密码本里最可能的那几条，对一个加密条目做「开头一点点」的快速校验。
-            probe = min(enc_entries, key=lambda e: getattr(e, "size", 0) or 0).path
+            # 拿密码本里最可能的那几条，对一个加密文件做「开头一点点」的快速校验。
+            probes = [e for e in enc_entries if not getattr(e, "is_dir", False)]
+            probe = min(probes or enc_entries, key=lambda e: getattr(e, "size", 0) or 0).path
             for pwd in passwords[:12]:
                 if not pwd:
                     continue
@@ -647,7 +622,7 @@ class SevenZip:
         args = ["a", f"-t{fmt}", LEVELS.get(level_key, "-mx3"), "-bsp1", "-sccUTF-8"]
         if threads and threads >= 1:
             args.append(f"-mmt={threads}")
-        v = VOLUMES.get(volume_key)
+        v = volume_arg(volume_key)
         if v:
             args.append(v)
         if password:
@@ -950,7 +925,9 @@ class PasswordBook:
         if os.path.isfile(self.path):
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
-                    self.items = json.load(f)
+                    raw = json.load(f)
+                self.items = ([it for it in raw if isinstance(it, dict) and it.get("password")]
+                              if isinstance(raw, list) else [])
             except Exception:
                 self.items = []
         if not isinstance(self.items, list):
@@ -992,14 +969,15 @@ class PasswordBook:
 
     def import_txt(self, path: str) -> int:
         n = 0
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        try:
+            f = open(path, "r", encoding="utf-8", errors="ignore")
+        except OSError:
+            return 0
+        with f:
             for line in f:
                 p = line.strip()
-                if p and not any(it["password"] == p for it in self.items):
+                if p and not any(it.get("password") == p for it in self.items):
                     self.items.append({"password": p, "note": "导入", "hits": 0, "last": ""})
                     n += 1
         self.save()
         return n
-
-
-import json  # noqa: E402  (放在此处避免与上方重复导入冲突)

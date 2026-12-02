@@ -21,17 +21,30 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.app.ProgressDialog;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.Locale;
 import java.util.function.Consumer;
 
@@ -45,6 +58,7 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private PasswordBook pwdBook;
+    private OutputHistory outHistory;
 
     // 界面
     private LinearLayout permissionCard;
@@ -52,6 +66,15 @@ public class MainActivity extends Activity {
     private LinearLayout resultCard;
     private LinearLayout recentBox;
     private LinearLayout recentSection;
+    private LinearLayout historyBox;
+    private LinearLayout historyBar;
+    private TextView tabRecent, tabHistory, btnSelectAll;
+    private final Set<String> selectedHistory = new LinkedHashSet<>();
+    private final Set<String> selectedRecent = new LinkedHashSet<>();
+    private List<OutputHistory.Record> historyRecords = new ArrayList<>();
+    private List<File> recentFiles = new ArrayList<>();
+    private boolean historyTab = false;
+    private boolean historySynced = false;
     private TextView tvTaskName, tvTaskMeta, tvEntryLabel, tvLog, tvResultTitle, tvResultPath;
     private UiKit.Bar barTotal, barFile;
     private TextView btnCancel;
@@ -78,13 +101,18 @@ public class MainActivity extends Activity {
     private EditText compNameInput;
     private EditText compPwdInput;
     private TextView btnOpenDir, btnOpenFile, btnAgain;
-    private String pwdUriKey = "";
-    private int pwdTries = 0;
+    private final List<String> queueFailures = new ArrayList<>();
+    private int queueTotal = 0;
+    private volatile CountDownLatch passwordLatch;
+    private volatile String passwordAnswer;
+    private volatile AlertDialog passwordDialog;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         pwdBook = new PasswordBook(this);
+        pwdBook.ensureSeed("shenshangNB", "默认密码");
+        outHistory = new OutputHistory(this);
         outSubDir = getPreferences(MODE_PRIVATE).getString("outSub", "小白解压");
         buildUi();
         consumeIncoming(getIntent());
@@ -140,6 +168,7 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
         }
         final List<Uri> list = uris;
+        rememberIncoming(list);
         if (looksLikeArchive(displayName(list.get(0)))) {
             ui.post(() -> startQueue(list));
             return;
@@ -183,21 +212,27 @@ public class MainActivity extends Activity {
         super.onResume();
         refreshPermissionCard();
         if (recentBox.getChildCount() == 0) scanRecent();
+        if (historyBox.getChildCount() == 0) refreshHistory();
     }
 
     // ============================================================ 界面搭建
 
     private void buildUi() {
+        FrameLayout shell = new FrameLayout(this);
+        shell.setBackgroundColor(UiKit.PAGE_BG);
+
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(UiKit.PAGE_BG);
         scroll.setFillViewport(true);
+        shell.addView(scroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = UiKit.dp(this, 20);
-        root.setPadding(pad, UiKit.dp(this, 28), pad, UiKit.dp(this, 34));
+        // 底部固定操作条不再藏在列表末尾，给内容留出可滚动的空间
+        root.setPadding(pad, UiKit.dp(this, 28), pad, UiKit.dp(this, 116));
         scroll.addView(root);
-        setContentView(scroll);
 
         // 品牌头
         LinearLayout head = new LinearLayout(this);
@@ -222,7 +257,7 @@ public class MainActivity extends Activity {
         title.setTextColor(UiKit.TEXT);
         titles.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("解压 · 压缩　　手机版 v2.5.1");
+        sub.setText("解压 · 压缩　　手机版 v2.7.0");
         sub.setTextSize(12);
         sub.setTextColor(UiKit.TEXT_SUB);
         sub.setPadding(0, UiKit.dp(this, 2), 0, 0);
@@ -332,6 +367,7 @@ public class MainActivity extends Activity {
         btnCancel = UiKit.smallButton(this, "取消");
         btnCancel.setOnClickListener(v -> {
             cancelled = true;
+            releasePasswordWait();
             appendLog("正在取消…");
         });
         LinearLayout cancelRow = new LinearLayout(this);
@@ -374,15 +410,60 @@ public class MainActivity extends Activity {
         resultCard.setVisibility(View.GONE);
         root.addView(resultCard, cardLp());
 
-        // 最近压缩包
+        // 最近压缩包 / 输出记录
         recentSection = new LinearLayout(this);
         recentSection.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setGravity(Gravity.CENTER_VERTICAL);
+        tabRow.setPadding(0, 0, 0, UiKit.dp(this, 10));
+
+        tabRecent = tabLabel("输入记录");
+        tabHistory = tabLabel("输出记录");
+        btnSelectAll = UiKit.smallButton(this, "全选");
+        btnSelectAll.setOnClickListener(v -> toggleSelectAll());
+        LinearLayout.LayoutParams tab1 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tab1.rightMargin = UiKit.dp(this, 18);
+        tabRow.addView(tabRecent, tab1);
+        tabRow.addView(tabHistory);
+        LinearLayout.LayoutParams spacer = new LinearLayout.LayoutParams(0, 1, 1);
+        tabRow.addView(new View(this), spacer);
+        tabRow.addView(btnSelectAll);
+        recentSection.addView(tabRow);
+
         recentBox = new LinearLayout(this);
         recentBox.setOrientation(LinearLayout.VERTICAL);
+        recentSection.addView(recentBox);
+
+        historyBox = new LinearLayout(this);
+        historyBox.setOrientation(LinearLayout.VERTICAL);
+        historyBox.setVisibility(View.GONE);
+        recentSection.addView(historyBox);
+
+        historyBar = new LinearLayout(this);
+        historyBar.setOrientation(LinearLayout.HORIZONTAL);
+        historyBar.setGravity(Gravity.CENTER_VERTICAL);
+        int hp = UiKit.dp(this, 14);
+        historyBar.setPadding(hp, hp, hp, hp);
+        historyBar.setBackgroundColor(Color.WHITE);
+        historyBar.setElevation(UiKit.dp(this, 8));
+        historyBar.setVisibility(View.VISIBLE);
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM);
+        shell.addView(historyBar, barLp);
+        btnSelectAll.setVisibility(View.VISIBLE);
+        tabRecent.setTextColor(UiKit.BLUE);
+        tabHistory.setTextColor(UiKit.TEXT);
+
+        tabRecent.setOnClickListener(v -> showTab(false));
+        tabHistory.setOnClickListener(v -> showTab(true));
+
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rlp.topMargin = UiKit.dp(this, 26);
-        recentSection.addView(recentBox);
         root.addView(recentSection, rlp);
 
         // 底部三个入口
@@ -412,6 +493,8 @@ public class MainActivity extends Activity {
         bottom.addView(btnPwd, one);
         bottom.addView(btnOut, two);
         bottom.addView(btnAbout, three);
+        setContentView(shell);
+        updateHistoryBar();
     }
 
     private TextView toolButton(String text) {
@@ -671,7 +754,75 @@ public class MainActivity extends Activity {
                     new String[]{"0", "104857600", "524288000", "1073741824", "10737418240"},
                     String.valueOf(compVolume),
                     v -> { compVolume = Long.parseLong(v); refreshCompChips(); });
+            boolean custom = compVolume > 0 && !isPresetVolume(compVolume);
+            TextView customChip = chip(custom ? "自定义 " + Util.size(compVolume) : "自定义…", custom);
+            customChip.setOnClickListener(v -> showCustomVolumeDialog());
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            compVolRow.addView(customChip, lp);
         }
+    }
+
+    private boolean isPresetVolume(long v) {
+        return v == 0 || v == 104857600L || v == 524288000L
+                || v == 1073741824L || v == 10737418240L;
+    }
+
+    /** 自己填分卷大小：数值 + MB/GB，保留原有的固定档位。 */
+    private void showCustomVolumeDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = UiKit.dp(this, 18);
+        box.setPadding(p, UiKit.dp(this, 8), p, 0);
+
+        TextView hint = new TextView(this);
+        hint.setText("输入每个分卷的大小，例如 200MB、1.5GB。");
+        hint.setTextSize(12);
+        hint.setTextColor(UiKit.TEXT_SUB);
+        hint.setPadding(0, 0, 0, UiKit.dp(this, 8));
+        box.addView(hint);
+
+        EditText number = new EditText(this);
+        number.setHint("数值");
+        number.setSingleLine(true);
+        number.setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+                | android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        long mb = compVolume > 0 ? compVolume / 1048576L : 200L;
+        number.setText(String.valueOf(Math.max(1, mb)));
+        number.setTextSize(14);
+        box.addView(number);
+
+        RadioGroup units = new RadioGroup(this);
+        RadioButton mbBtn = new RadioButton(this);
+        mbBtn.setText("MB");
+        mbBtn.setChecked(true);
+        RadioButton gbBtn = new RadioButton(this);
+        gbBtn.setText("GB");
+        units.addView(mbBtn);
+        units.addView(gbBtn);
+        box.addView(units);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("自定义分卷")
+                .setView(box)
+                .setPositiveButton("确定", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            try {
+                double value = Double.parseDouble(number.getText().toString().trim());
+                if (value <= 0) { toast("分卷大小要大于 0"); return; }
+                long bytes = (long) (value * (gbBtn.isChecked() ? 1073741824D : 1048576D));
+                if (bytes < 1024L * 1024L) { toast("最小 1MB"); return; }
+                if (bytes > 1024L * 1024L * 1024L * 1024L) { toast("分卷太大了"); return; }
+                compVolume = bytes;
+                dialog.dismiss();
+                refreshCompChips();
+            } catch (Exception e) {
+                toast("请输入数字，例如 200 或 1.5");
+            }
+        }));
+        dialog.show();
     }
 
     private void refreshCompSrc() {
@@ -809,6 +960,12 @@ public class MainActivity extends Activity {
                     outDir.getAbsolutePath()));
             appendLog("✓ 压缩完成：" + TextUtils.join("、", names));
             tvTaskMeta.setText("完成");
+            OutputHistory.Record rec = OutputHistory.compress(base + "." + fmt, r.outFiles, size);
+            if (rec != null) {
+                outHistory.add(rec);
+                refreshHistoryIfVisible();
+            }
+            showCompressDoneDialog(base, r.outFiles, size, outDir);
         } else if (r.code == CompressEngine.ERR_CANCELLED) {
             tvResultTitle.setText("已取消");
             tvResultTitle.setTextColor(UiKit.TEXT_SUB);
@@ -821,6 +978,18 @@ public class MainActivity extends Activity {
             appendLog("✗ 压缩失败：" + r.message);
             tvTaskMeta.setText("失败");
         }
+    }
+
+    /** 压缩成功后的结果弹窗：确认 = 关掉什么都不动；分享 = 直接发给别的 App。 */
+    private void showCompressDoneDialog(String base, List<File> files, long size, File outDir) {
+        if (isFinishing() || files == null || files.isEmpty()) return;
+        String name = files.size() == 1 ? files.get(0).getName() : base + "（" + files.size() + " 个分卷）";
+        new AlertDialog.Builder(this)
+                .setTitle("压缩完成")
+                .setMessage(name + " · " + Util.size(size) + "\n\n" + outDir.getAbsolutePath())
+                .setNegativeButton("确认", null)
+                .setPositiveButton("分享", (d, w) -> shareFiles(files))
+                .show();
     }
 
     // ============================================================ 输出目录
@@ -922,11 +1091,8 @@ public class MainActivity extends Activity {
             if (worker.isAlive()) { toast("还在解压，先等一下"); return; }
         }
         cancelled = false;
-        String key = uris.size() == 1 ? uris.get(0).toString() : "multi";
-        if (!key.equals(pwdUriKey)) {
-            pwdUriKey = key;
-            pwdTries = 0;
-        }
+        queueFailures.clear();
+        queueTotal = uris.size();
         resultCard.setVisibility(View.GONE);
         taskCard.setVisibility(View.VISIBLE);
         barTotal.setProgress(0);
@@ -946,6 +1112,7 @@ public class MainActivity extends Activity {
                 btnCancel.setVisibility(View.GONE);
                 if (!cancelled) {
                     appendLog("全部完成。");
+                    showQueueSummary();
                 }
             });
         }, "lvxia-worker");
@@ -994,80 +1161,133 @@ public class MainActivity extends Activity {
 
         try {
             List<String> pwds = pwdBook.ordered();
+            boolean asked = false;
+            String usedPassword = "";
 
             // 1. 探测（读文件头，认格式、数条目）
             post(() -> { tvTaskMeta.setText("正在识别格式…"); barTotal.setProgress(0); });
-            final ArchiveEngine.Info info = probeRobust(src, pwds, name);
-            if (info.code == ArchiveEngine.ERR_PASSWORD) {   // 密码本里的都不对，或还没有密码，都要能补
-                onPasswordNeeded(name, uri, null);
-                return;
+            ArchiveEngine.Info info = probeRobust(src, pwds, name);
+            if (info.code == ArchiveEngine.ERR_PASSWORD) {
+                String entered = askPassword(name);
+                if (entered == null) {
+                    queueFail(name, "需要密码，已跳过");
+                    return;
+                }
+                usedPassword = entered;
+                asked = true;
+                pwds = pwdBook.ordered();
+                info = probeRobust(src, pwds, name);
+                if (info.code == ArchiveEngine.ERR_PASSWORD) {
+                    queueFail(name, "密码不正确，已跳过");
+                    return;
+                }
             }
             if (info.code != ArchiveEngine.OK) {
-                post(() -> {
-                    appendLog("✗ " + name + "：" + ArchiveEngine.friendly(info.code) + "（" + info.message + "）");
-                    tvTaskMeta.setText("跳过：" + ArchiveEngine.friendly(info.code));
-                    resultCard.setVisibility(View.VISIBLE);
-                    tvResultTitle.setText("这个包没能解开");
-                    tvResultTitle.setTextColor(0xFFB3261E);
-                    tvResultPath.setText(name + " — " + ArchiveEngine.friendly(info.code));
-                });
+                queueFail(name, ArchiveEngine.friendly(info.code) + "（" + info.message + "）");
                 return;
             }
 
-            long total = info.bytes;
+            final long total = info.bytes;
+            final int entries = info.entries;
+            final boolean encrypted = info.encrypted;
             grandTotal = total > 0 ? total : 1;
             post(() -> {
                 tvTaskMeta.setText(String.format(Locale.US, "%d 个条目 · %s%s",
-                        info.entries, Util.size(total), info.encrypted ? " · 加密" : ""));
+                        entries, Util.size(total), encrypted ? " · 加密" : ""));
                 barTotal.setProgress(0);
-                barFile.setProgress(0);
-                appendLog("识别到 " + info.entries + " 个条目，解压中…");
+                barFile.setProgress(1f);
+                appendLog("识别到 " + entries + " 个条目，解压中…");
             });
 
             // 2. 解到底：.7z 走纯 Java 引擎（加密/加密头都行），其余走 libarchive，失败再换内置 7-Zip
-            File base = outRoot();
-            ArchiveEngine.DeepResult dr = null;
-            ParcelFileDescriptor hold = null;
-            try {
-                String path;
-                if ("file".equals(uri.getScheme())) {
-                    path = uri.getPath();
-                } else {
-                    hold = src.open();
-                    path = "/proc/" + android.os.Process.myPid() + "/fd/" + hold.getFd();
-                }
-                dr = ArchiveEngine.extractDeepAuto(this, path, name, base, pwds,
-                        MAX_DEPTH, new CbImpl(), info.entries);
-            } finally {
-                if (hold != null) try { hold.close(); } catch (Exception ignored) { }
-            }
-
+            ArchiveEngine.DeepResult dr = extractOnce(src, uri, name, pwds, info.entries);
             if (dr.code == ArchiveEngine.ERR_PASSWORD) {
-                onPasswordNeeded(name, uri, dr.rootDir);
-                return;
+                if (asked) {
+                    queueFail(name, "密码不正确，已跳过");
+                    return;
+                }
+                String entered = askPassword(name);
+                if (entered == null) {
+                    queueFail(name, "需要密码，已跳过");
+                    return;
+                }
+                usedPassword = entered;
+                asked = true;
+                pwds = pwdBook.ordered();
+                dr = extractOnce(src, uri, name, pwds, info.entries);
+                if (dr.code == ArchiveEngine.ERR_PASSWORD) {
+                    queueFail(name, "密码不正确，已跳过");
+                    return;
+                }
             }
 
             if (dr.code == ArchiveEngine.OK || dr.code == ArchiveEngine.ERR_CANCELLED) {
+                if (dr.code == ArchiveEngine.OK && !usedPassword.isEmpty()) {
+                    pwdBook.add(usedPassword, "");
+                }
                 finishOk(name, dr);
             } else {
-                finishFail(name, dr);
+                queueFail(name, ArchiveEngine.friendly(dr.code) + "：" + dr.message);
             }
         } catch (Throwable t) {
             String msg = t.getMessage() == null ? t.toString() : t.getMessage();
-            post(() -> {
-                appendLog("✗ " + name + "：" + msg);
-                tvTaskMeta.setText("出错");
-                resultCard.setVisibility(View.VISIBLE);
-                tvResultTitle.setText("解压失败");
-                tvResultTitle.setTextColor(0xFFB3261E);
-                tvResultPath.setText(msg);
-            });
+            queueFail(name, msg);
         }
     }
 
+    private ArchiveEngine.DeepResult extractOnce(ArchiveEngine.Source src, Uri uri, String name,
+                                                 List<String> pwds, int entries) throws Exception {
+        File base = outRoot();
+        ParcelFileDescriptor hold = null;
+        try {
+            String path;
+            if ("file".equals(uri.getScheme())) {
+                path = uri.getPath();
+            } else {
+                hold = src.open();
+                path = "/proc/" + android.os.Process.myPid() + "/fd/" + hold.getFd();
+            }
+            return ArchiveEngine.extractDeepAuto(this, path, name, base, pwds,
+                    MAX_DEPTH, new CbImpl(), entries);
+        } finally {
+            if (hold != null) try { hold.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private void queueFail(String name, String reason) {
+        queueFailures.add(name + "：" + reason);
+        post(() -> {
+            appendLog("✗ " + name + "：" + reason + "（先跳过，继续后面的包）");
+            tvTaskMeta.setText("已跳过，继续下一个");
+        });
+    }
+
+    private void showQueueSummary() {
+        if (queueFailures.isEmpty()) {
+            toast("全部解压完成");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < queueFailures.size(); i++) {
+            if (i > 0) sb.append("\n");
+            sb.append(i + 1).append(". ").append(queueFailures.get(i));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("解压完成，失败 " + queueFailures.size() + " 个")
+                .setMessage("以下压缩包已跳过，其他包已经解完：\n\n" + sb)
+                .setPositiveButton("知道了", null)
+                .show();
+    }
+
     private void finishOk(String name, ArchiveEngine.DeepResult dr) {
-        pwdTries = 0;
         File root = dr.rootDir;
+        if (dr.code == ArchiveEngine.OK && dr.outputs != null && !dr.outputs.isEmpty()) {
+            OutputHistory.Record rec = OutputHistory.extract(name, dr.outputs, dr.bytes);
+            if (rec != null) {
+                outHistory.add(rec);
+                refreshHistoryIfVisible();
+            }
+        }
         lastResultDir = root;
         lastSingleFile = null;
 
@@ -1098,36 +1318,19 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void finishFail(String name, ArchiveEngine.DeepResult dr) {
+    /**
+     * 后台线程里等用户输密码：弹窗不重启队列，只让当前这个包暂停。
+     * 返回 null 表示用户点了“跳过”。
+     */
+    private String askPassword(String name) {
+        final CountDownLatch latch = new CountDownLatch(1);
+        passwordLatch = latch;
+        passwordAnswer = null;
         post(() -> {
-            resultCard.setVisibility(View.VISIBLE);
-            tvResultTitle.setText("解压未完全成功");
-            tvResultTitle.setTextColor(0xFFB3261E);
-            tvResultPath.setText(name + " — " + ArchiveEngine.friendly(dr.code) + "：" + dr.message);
-            appendLog("✗ " + ArchiveEngine.friendly(dr.code) + "：" + dr.message);
-            tvTaskMeta.setText("失败");
-        });
-    }
-
-    /** 连续试太多次还不对，就别无限弹窗了，直接说清楚 */
-    private void onPasswordNeeded(String name, Uri uri, File partialDir) {
-        pwdTries++;
-        if (pwdTries > 4) {
-            post(() -> {
-                appendLog("✗ " + name + "：连着 " + (pwdTries - 1) + " 个密码都不对，先停一下");
-                resultCard.setVisibility(View.VISIBLE);
-                tvResultTitle.setText("密码试不对");
-                tvResultTitle.setTextColor(0xFFB3261E);
-                tvResultPath.setText(name + " —— 可能密码本身不对，或这个包用了引擎不支持的特殊加密。\n"
-                        + "日志里能看到引擎原话，发我就能定位。");
-            });
-            return;
-        }
-        requestPassword(name, uri, partialDir);
-    }
-
-    private void requestPassword(String name, Uri uri, File partialDir) {
-        post(() -> {
+            if (cancelled) {
+                latch.countDown();
+                return;
+            }
             EditText input = new EditText(this);
             input.setHint("压缩包密码");
             input.setSingleLine(true);
@@ -1135,20 +1338,50 @@ public class MainActivity extends Activity {
             input.setPadding(p, p, p, p);
             AlertDialog dlg = new AlertDialog.Builder(this)
                     .setTitle("「" + name + "」需要密码")
-                    .setMessage("输入密码后会记进密码本，下次自动填。")
+                    .setMessage("输入后会记进密码本，后面的包遇到同一个密码会自动用。\n"
+                            + "不确定就点“跳过”，这个包先挂起，其他包继续解，最后统一报告失败。")
                     .setView(input)
-                    .setPositiveButton("解压", (d, w) -> {
-                        String pwd = input.getText().toString();
-                        if (pwd.isEmpty()) { toast("密码不能为空"); return; }
-                        pwdBook.add(pwd, "");
-                        List<Uri> one = new ArrayList<>();
-                        one.add(uri);
-                        startQueue(one);
+                    .setPositiveButton("解压", null)
+                    .setNegativeButton("跳过", (d, w) -> {
+                        passwordAnswer = null;
+                        latch.countDown();
                     })
-                    .setNegativeButton("算了", null)
                     .create();
+            dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                    .setOnClickListener(v -> {
+                        String pwd = input.getText().toString().trim();
+                        if (pwd.isEmpty()) { toast("密码不能为空"); return; }
+                        passwordAnswer = pwd;
+                        latch.countDown();
+                        dlg.dismiss();
+                    }));
+            dlg.setOnDismissListener(d -> {
+                if (passwordLatch == latch) passwordLatch = null;
+                passwordDialog = null;
+                latch.countDown();
+            });
+            passwordDialog = dlg;
             dlg.show();
         });
+        try {
+            // 兜底：Activity 被系统回收、弹窗没机会显示时，后台线程不能永远卡住
+            latch.await(5, TimeUnit.MINUTES);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (passwordLatch == latch) releasePasswordWait();
+        return passwordAnswer;
+    }
+
+    private void releasePasswordWait() {
+        CountDownLatch latch = passwordLatch;
+        if (latch != null) {
+            passwordAnswer = null;
+            latch.countDown();
+        }
+        AlertDialog dlg = passwordDialog;
+        passwordDialog = null;
+        if (dlg != null && dlg.isShowing()) dlg.dismiss();
     }
 
     // ============================================================ 进度回调
@@ -1486,21 +1719,609 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    // ============================================================ 分享 / 删除
+
+    private void shareSelected() {
+        List<OutputHistory.Record> records = selectedRecords();
+        if (records.isEmpty()) { toast("先选要分享的内容"); return; }
+        int mode = pwdBook.shareMode();
+        if (mode == PasswordBook.SHARE_ENCRYPT && !pwdBook.sharePassword().isEmpty()) {
+            doShare(records, true, pwdBook.sharePassword());
+            return;
+        }
+        if (mode == PasswordBook.SHARE_PLAIN) {
+            doShare(records, false, "");
+            return;
+        }
+        showShareChoice(records);
+    }
+
+    private void showShareChoice(List<OutputHistory.Record> records) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = UiKit.dp(this, 18);
+        box.setPadding(pad, UiKit.dp(this, 8), pad, 0);
+
+        TextView hint = new TextView(this);
+        hint.setText("分享前要不要加密？");
+        hint.setTextSize(13);
+        hint.setTextColor(UiKit.TEXT_SUB);
+        hint.setPadding(0, 0, 0, UiKit.dp(this, 8));
+        box.addView(hint);
+
+        RadioGroup group = new RadioGroup(this);
+        RadioButton enc = new RadioButton(this);
+        enc.setText("加密分享（7z）");
+        enc.setChecked(true);
+        RadioButton plain = new RadioButton(this);
+        plain.setText("直接分享原文件");
+        group.addView(enc);
+        group.addView(plain);
+        box.addView(group);
+
+        EditText pwd = new EditText(this);
+        pwd.setHint("密码");
+        pwd.setSingleLine(true);
+        pwd.setText(pwdBook.sharePassword().isEmpty() ? "shenshangNB" : pwdBook.sharePassword());
+        pwd.setTextSize(13);
+        box.addView(pwd);
+
+        CheckBox remember = new CheckBox(this);
+        remember.setText("记住这个选择，以后不再问");
+        remember.setTextSize(12);
+        box.addView(remember);
+
+        group.setOnCheckedChangeListener((g, checkedId) ->
+                pwd.setVisibility(enc.isChecked() ? View.VISIBLE : View.GONE));
+        plain.setOnCheckedChangeListener((b, checked) -> pwd.setVisibility(checked ? View.GONE : View.VISIBLE));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("分享")
+                .setView(box)
+                .setPositiveButton("分享", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            boolean encrypt = enc.isChecked();
+            String pw = pwd.getText().toString().trim();
+            if (encrypt && pw.isEmpty()) { toast("密码不能为空"); return; }
+            if (remember.isChecked()) {
+                pwdBook.setShareMode(encrypt ? PasswordBook.SHARE_ENCRYPT : PasswordBook.SHARE_PLAIN, pw);
+            }
+            dialog.dismiss();
+            doShare(records, encrypt, pw);
+        }));
+        dialog.show();
+    }
+
+    private void doShare(List<OutputHistory.Record> records, boolean encrypt, String pwd) {
+        List<File> roots = new ArrayList<>();
+        boolean hasDir = false;
+        for (OutputHistory.Record r : records) {
+            for (String p : r.paths) {
+                File f = new File(p);
+                if (!f.exists()) continue;
+                roots.add(f);
+                if (f.isDirectory()) hasDir = true;
+            }
+        }
+        if (roots.isEmpty()) { toast("文件不在了，没法分享"); return; }
+        final boolean pack = encrypt || hasDir;
+        final List<File> files = roots;
+        ProgressDialog pd = new ProgressDialog(this);
+        pd.setMessage(encrypt ? "正在加密打包…" : "正在准备分享…");
+        pd.setCancelable(false);
+        pd.show();
+        new Thread(() -> {
+            try {
+                List<File> shareList = new ArrayList<>();
+                if (pack) {
+                    CompressEngine.Options o = new CompressEngine.Options();
+                    o.format = encrypt ? "7z" : "zip";
+                    o.level = 3;
+                    o.password = encrypt ? pwd : "";
+                    o.outDir = shareDir();
+                    o.baseName = bundleName(records, encrypt);
+                    CompressEngine.Result r = CompressEngine.compress(MainActivity.this, o,
+                            CompressEngine.fromFiles(files), null);
+                    if (r.code != CompressEngine.OK || r.outFiles.isEmpty()) {
+                        post(() -> toast("打包失败：" + r.message));
+                        return;
+                    }
+                    shareList.addAll(r.outFiles);
+                } else {
+                    shareList.addAll(files);
+                }
+                post(() -> {
+                    if (!isFinishing()) shareFiles(shareList);
+                });
+            } catch (Throwable t) {
+                post(() -> toast("分享失败：" + (t.getMessage() == null ? t.toString() : t.getMessage())));
+            } finally {
+                post(pd::dismiss);
+            }
+        }, "lvxia-share").start();
+    }
+
+    private String bundleName(List<OutputHistory.Record> records, boolean encrypt) {
+        String base;
+        if (records.size() == 1) {
+            OutputHistory.Record r = records.get(0);
+            String name = r.displayTitle();
+            base = r.dir || new File(r.path).isDirectory() ? name : Util.stripArchiveExt(name);
+            if (base == null || base.isEmpty()) base = name;
+        } else {
+            OutputHistory.Record firstRec = records.get(0);
+            String first = firstRec.displayTitle();
+            if (!firstRec.dir) first = Util.stripArchiveExt(first);
+            base = first + "等" + records.size() + "项";
+        }
+        String date = new java.text.SimpleDateFormat("yyyyMMdd", Locale.US)
+                .format(new java.util.Date());
+        return OutputHistory.shareName(base, encrypt, date);
+    }
+
+    private File shareDir() {
+        File d = new File(getExternalFilesDir(null), "share");
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        File[] kids = d.listFiles();
+        long now = System.currentTimeMillis();
+        if (kids != null) for (File f : kids) {
+            if (now - f.lastModified() > 24L * 60 * 60 * 1000) Util.deleteQuiet(f);
+        }
+        return d;
+    }
+
+    private void shareFiles(List<File> files) {
+        if (files == null || files.isEmpty()) { toast("没有可分享的文件"); return; }
+        List<Uri> uris = new ArrayList<>();
+        for (File f : files) if (f.exists() && !f.isDirectory()) uris.add(ExportProvider.uriFor(f));
+        if (uris.isEmpty()) { toast("没有可分享的文件"); return; }
+        if (uris.size() == 1) {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType(Util.mimeOf(files.get(0).getName()));
+            i.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+            i.setClipData(android.content.ClipData.newRawUri("file", uris.get(0)));
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "分享到"));
+        } else {
+            Intent i = new Intent(Intent.ACTION_SEND_MULTIPLE);
+            i.setType("*/*");
+            i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, new ArrayList<>(uris));
+            android.content.ClipData clip = android.content.ClipData.newRawUri("files", uris.get(0));
+            for (int k = 1; k < uris.size(); k++) clip.addItem(new android.content.ClipData.Item(uris.get(k)));
+            i.setClipData(clip);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "分享到"));
+        }
+    }
+
+    private void deleteSelected() {
+        final List<OutputHistory.Record> records = selectedRecords();
+        if (records.isEmpty()) return;
+        String[] options = {"仅删除记录", "删除记录并删除本地文件"};
+        new AlertDialog.Builder(this)
+                .setTitle("删除选中项")
+                .setItems(options, (d, which) -> {
+                    if (which == 0) deleteRecordsOnly(records);
+                    else confirmDeleteFiles(records);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void deleteRecordsOnly(List<OutputHistory.Record> records) {
+        for (OutputHistory.Record r : records) outHistory.remove(r.id);
+        selectedHistory.clear();
+        refreshHistory();
+        toast("已删除记录");
+    }
+
+    private void confirmDeleteFiles(final List<OutputHistory.Record> records) {
+        long bytes = 0;
+        boolean allImport = true;
+        for (OutputHistory.Record r : records) {
+            if (r.bytes > 0) bytes += r.bytes;
+            if (!OutputHistory.KIND_IMPORT.equals(r.kind)) allImport = false;
+        }
+        String size = bytes > 0 ? Util.size(bytes) : "大小未知";
+        String note = allImport ? "\n\n导入记录只会删除应用内副本，原文件不会被删。" : "";
+        new AlertDialog.Builder(this)
+                .setTitle("删除本地文件？")
+                .setMessage("将删除 " + records.size() + " 条记录对应的文件/文件夹（" + size + "）。\n\n删除后无法恢复。" + note)
+                .setPositiveButton("确认删除", (d, w) -> deleteFilesAndRecords(records))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void deleteFilesAndRecords(List<OutputHistory.Record> records) {
+        File root = outRoot();
+        File legacyRoot = new File(getExternalFilesDir(null), "out");
+        File inbox = inboxDir();
+        boolean blocked = false;
+        for (OutputHistory.Record r : records) {
+            for (String p : r.paths) {
+                File f = new File(p);
+                if (!OutputHistory.canDelete(root, f)
+                        && !OutputHistory.canDelete(legacyRoot, f)
+                        && !OutputHistory.canDelete(inbox, f)) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (blocked) break;
+        }
+        if (blocked) {
+            toast("有记录指向输出根目录或未知位置，已停止删除文件");
+            return;
+        }
+        for (OutputHistory.Record r : records) {
+            for (String p : r.paths) Util.deleteQuiet(new File(p));
+            outHistory.remove(r.id);
+        }
+        selectedHistory.clear();
+        refreshHistory();
+        toast("已删除记录和本地文件");
+    }
+
+    // ============================================================ 外部打开导入
+
+    private File inboxDir() {
+        File d = new File(getExternalFilesDir(null), "inbox");
+        //noinspection ResultOfMethodCallIgnored
+        d.mkdirs();
+        return d;
+    }
+
+    private void rememberIncoming(List<Uri> uris) {
+        final List<Uri> list = new ArrayList<>(uris);
+        new Thread(() -> {
+            for (Uri u : list) {
+                try {
+                    String name = displayName(u);
+                    if (name == null || name.isEmpty()) name = "导入文件";
+                    name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+                    File target = CompressEngine.uniqueTarget(inboxDir(), name);
+                    try (InputStream in = "file".equals(u.getScheme())
+                            ? new FileInputStream(new File(u.getPath()))
+                            : getContentResolver().openInputStream(u);
+                         OutputStream out = new FileOutputStream(target)) {
+                        if (in == null) continue;
+                        byte[] buf = new byte[1 << 16];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    OutputHistory.Record r = OutputHistory.imported(target, name, target.length());
+                    if (r != null) {
+                        outHistory.add(r);
+                        post(this::refreshHistoryIfVisible);
+                    }
+                } catch (Throwable ignored) { }
+            }
+        }, "lvxia-inbox").start();
+    }
+
+    // ============================================================ 最近压缩包 / 输出记录
+
+    private TextView tabLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(15);
+        tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        tv.setTextColor(UiKit.TEXT);
+        tv.setPadding(0, UiKit.dp(this, 4), 0, UiKit.dp(this, 4));
+        tv.setClickable(true);
+        tv.setFocusable(true);
+        return tv;
+    }
+
+    private void showTab(boolean history) {
+        historyTab = history;
+        tabRecent.setTextColor(history ? UiKit.TEXT : UiKit.BLUE);
+        tabHistory.setTextColor(history ? UiKit.BLUE : UiKit.TEXT);
+        recentBox.setVisibility(history ? View.GONE : View.VISIBLE);
+        historyBox.setVisibility(history ? View.VISIBLE : View.GONE);
+        historyBar.setVisibility(View.VISIBLE);
+        btnSelectAll.setVisibility(View.VISIBLE);
+        selectedHistory.clear();
+        selectedRecent.clear();
+        if (history) refreshHistory();
+        else renderRecent();
+    }
+
+    private void refreshHistoryIfVisible() {
+        if (historyTab) refreshHistory();
+    }
+
+    private void refreshHistory() {
+        if (!historySynced) {
+            historySynced = true;
+            outHistory.syncFrom(outRoot());
+        }
+        historyRecords = outHistory.load();
+        selectedHistory.clear();
+        renderHistory();
+    }
+
+    private void renderHistory() {
+        if (historyBox == null) return;
+        historyBox.removeAllViews();
+        if (historyRecords.isEmpty()) {
+            TextView t = new TextView(this);
+            t.setText("还没有输出记录。解压或压缩完成后，结果会自动出现在这里。");
+            t.setTextSize(12);
+            t.setTextColor(UiKit.TEXT_SUB);
+            int ep = UiKit.dp(this, 18);
+            t.setPadding(ep, ep, ep, ep);
+            t.setBackground(UiKit.roundStroke(UiKit.CARD_BG, UiKit.dp(this, 14), UiKit.BORDER, UiKit.dp(this, 1)));
+            historyBox.addView(t);
+            updateHistoryBar();
+            return;
+        }
+        for (OutputHistory.Record r : historyRecords) historyBox.addView(historyRow(r));
+        updateHistoryBar();
+    }
+
+    private View historyRow(OutputHistory.Record r) {
+        boolean selected = selectedHistory.contains(r.id);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int p = UiKit.dp(this, 14);
+        row.setPadding(p, p, p, p);
+        row.setBackground(UiKit.roundStroke(selected ? UiKit.SOFT_BLUE : UiKit.CARD_BG,
+                UiKit.dp(this, 14), selected ? UiKit.BLUE : UiKit.BORDER, UiKit.dp(this, 1)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = UiKit.dp(this, 10);
+        row.setLayoutParams(lp);
+
+        TextView icon = new TextView(this);
+        icon.setText(OutputHistory.KIND_COMPRESS.equals(r.kind) ? "压"
+                : OutputHistory.KIND_IMPORT.equals(r.kind) ? "入" : "解");
+        icon.setTextSize(12);
+        icon.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        icon.setTextColor(selected ? Color.WHITE : UiKit.BLUE);
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(UiKit.round(selected ? UiKit.BLUE : UiKit.SOFT_BLUE, UiKit.dp(this, 10)));
+        row.addView(icon, new LinearLayout.LayoutParams(UiKit.dp(this, 42), UiKit.dp(this, 42)));
+
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        midLp.leftMargin = UiKit.dp(this, 10);
+        TextView title = new TextView(this);
+        title.setText(r.displayTitle());
+        title.setTextSize(14);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTextColor(UiKit.TEXT);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        mid.addView(title);
+        TextView meta = new TextView(this);
+        String size = r.bytes > 0 ? Util.size(r.bytes) : "大小未知";
+        meta.setText(r.kind + " · " + Util.time(r.time) + " · " + size
+                + (r.dir ? " · 文件夹" : "") + (r.missing() ? " · 文件已不存在" : ""));
+        meta.setTextSize(11);
+        meta.setTextColor(r.missing() ? 0xFFB3261E : UiKit.TEXT_SUB);
+        meta.setPadding(0, UiKit.dp(this, 3), 0, 0);
+        mid.addView(meta);
+        row.addView(mid, midLp);
+
+        TextView check = new TextView(this);
+        check.setText(selected ? "✓" : "");
+        check.setTextSize(14);
+        check.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        check.setTextColor(Color.WHITE);
+        check.setGravity(Gravity.CENTER);
+        check.setBackground(UiKit.roundStroke(selected ? UiKit.BLUE : Color.WHITE,
+                UiKit.dp(this, 6), selected ? UiKit.BLUE : UiKit.BORDER, UiKit.dp(this, 1)));
+        row.addView(check, new LinearLayout.LayoutParams(UiKit.dp(this, 24), UiKit.dp(this, 24)));
+        row.setOnClickListener(v -> {
+            if (selectedHistory.contains(r.id)) selectedHistory.remove(r.id);
+            else selectedHistory.add(r.id);
+            renderHistory();
+        });
+        return row;
+    }
+
+    private void toggleSelectAll() {
+        if (historyTab) {
+            if (historyRecords.isEmpty()) return;
+            boolean all = true;
+            for (OutputHistory.Record r : historyRecords) {
+                if (!selectedHistory.contains(r.id)) { all = false; break; }
+            }
+            selectedHistory.clear();
+            if (!all) for (OutputHistory.Record r : historyRecords) selectedHistory.add(r.id);
+            renderHistory();
+        } else {
+            if (recentFiles.isEmpty()) return;
+            boolean all = true;
+            for (File f : recentFiles) {
+                if (!selectedRecent.contains(f.getAbsolutePath())) { all = false; break; }
+            }
+            selectedRecent.clear();
+            if (!all) for (File f : recentFiles) selectedRecent.add(f.getAbsolutePath());
+            renderRecent();
+        }
+    }
+
+    private void updateHistoryBar() {
+        if (historyBar == null) return;
+        historyBar.removeAllViews();
+        int n = historyTab ? selectedHistory.size() : selectedRecent.size();
+        TextView info = new TextView(this);
+        info.setText(n == 0 ? "未选择" : "已选 " + n + " 项");
+        info.setTextSize(12);
+        info.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        info.setTextColor(n == 0 ? UiKit.TEXT_SUB : UiKit.TEXT);
+        LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        historyBar.addView(info, infoLp);
+
+        if (historyTab) {
+            historyBar.addView(barButton("压缩", n > 0, v -> compressSelected()));
+        } else {
+            historyBar.addView(barButton("解压", n > 0, v -> extractRecentSelected()));
+        }
+        historyBar.addView(barButton("打开", n == 1, v -> {
+            if (historyTab) {
+                OutputHistory.Record r = firstSelected();
+                if (r != null) openRecord(r);
+            } else {
+                File f = firstSelectedRecent();
+                if (f != null) openRecent(f);
+            }
+        }));
+        historyBar.addView(barButton("分享", n > 0, v -> {
+            if (historyTab) shareSelected();
+            else shareRecentSelected();
+        }));
+        historyBar.addView(barButton("删除", n > 0, v -> {
+            if (historyTab) deleteSelected();
+            else deleteRecentSelected();
+        }));
+        historyBar.addView(barButton("取消", n > 0, v -> {
+            selectedHistory.clear();
+            selectedRecent.clear();
+            if (historyTab) renderHistory(); else renderRecent();
+        }));
+    }
+
+    private TextView barButton(String text, boolean enabled, View.OnClickListener l) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setHeight(UiKit.dp(this, 40));
+        tv.setPadding(UiKit.dp(this, 8), 0, UiKit.dp(this, 8), 0);
+        tv.setTextColor(enabled ? UiKit.BLUE : 0xFFB8BEC7);
+        tv.setBackground(UiKit.roundStroke(enabled ? UiKit.SOFT_BLUE : UiKit.CARD_BG,
+                UiKit.dp(this, 10), enabled ? UiKit.BLUE : UiKit.BORDER, UiKit.dp(this, 1)));
+        tv.setEnabled(enabled);
+        tv.setClickable(enabled);
+        if (enabled) tv.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = UiKit.dp(this, 6);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private OutputHistory.Record firstSelected() {
+        for (OutputHistory.Record r : historyRecords) {
+            if (selectedHistory.contains(r.id)) return r;
+        }
+        return null;
+    }
+
+    private List<OutputHistory.Record> selectedRecords() {
+        List<OutputHistory.Record> out = new ArrayList<>();
+        for (OutputHistory.Record r : historyRecords) {
+            if (selectedHistory.contains(r.id)) out.add(r);
+        }
+        return out;
+    }
+
+    private void openRecord(OutputHistory.Record r) {
+        if (r == null) return;
+        File f = firstExisting(r);
+        if (f == null) { toast("文件不在了"); return; }
+        if (f.isDirectory()) openDir(f);
+        else openFile(f);
+    }
+
+    private File firstExisting(OutputHistory.Record r) {
+        for (String p : r.paths) {
+            File f = new File(p);
+            if (f.exists()) return f;
+        }
+        return null;
+    }
+
+    private File firstSelectedRecent() {
+        for (File f : recentFiles) {
+            if (selectedRecent.contains(f.getAbsolutePath())) return f;
+        }
+        return null;
+    }
+
+    private List<File> selectedRecentFiles() {
+        List<File> out = new ArrayList<>();
+        for (File f : recentFiles) {
+            if (selectedRecent.contains(f.getAbsolutePath())) out.add(f);
+        }
+        return out;
+    }
+
+    private void openRecent(File f) {
+        if (f == null || !f.exists()) { toast("文件不在了"); return; }
+        if (f.isDirectory()) openDir(f);
+        else openFile(f);
+    }
+
+    private void extractRecentSelected() {
+        List<File> files = selectedRecentFiles();
+        if (files.isEmpty()) { toast("先选要解压的输入记录"); return; }
+        List<Uri> uris = new ArrayList<>();
+        for (File f : files) if (f.exists()) uris.add(Uri.fromFile(f));
+        if (uris.isEmpty()) { toast("文件不在了"); return; }
+        startQueue(uris);
+    }
+
+    private void shareRecentSelected() {
+        List<File> files = selectedRecentFiles();
+        if (files.isEmpty()) { toast("先选要分享的输入记录"); return; }
+        shareFiles(files);
+    }
+
+    private void deleteRecentSelected() {
+        final List<File> files = selectedRecentFiles();
+        if (files.isEmpty()) return;
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < files.size() && i < 4; i++) {
+            if (i > 0) names.append("\n");
+            names.append(files.get(i).getName());
+        }
+        if (files.size() > 4) names.append("\n… 还有 ").append(files.size() - 4).append(" 个");
+        new AlertDialog.Builder(this)
+                .setTitle("删除输入文件？")
+                .setMessage("将删除手机里的原始文件，删除后无法恢复：\n\n" + names)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认删除", (d, w) -> {
+                    for (File f : files) Util.deleteQuiet(f);
+                    selectedRecent.clear();
+                    recentFiles = new ArrayList<>();
+                    scanRecent();
+                })
+                .show();
+    }
+
+    /** 输出记录里的「压缩」：把选中结果直接放进打包面板当素材。 */
+    private void compressSelected() {
+        List<File> roots = new ArrayList<>();
+        for (OutputHistory.Record r : selectedRecords()) {
+            for (String p : r.paths) {
+                File f = new File(p);
+                if (f.exists()) roots.add(f);
+            }
+        }
+        if (roots.isEmpty()) { toast("文件不在了，没法压缩"); return; }
+        compItems.clear();
+        compItems.addAll(CompressEngine.fromFiles(roots));
+        if (compItems.isEmpty()) { toast("选中的内容里没有可压缩的文件"); return; }
+        refreshCompSrc();
+        showCompressSheet();
+    }
+
     // ============================================================ 最近压缩包
 
     private void scanRecent() {
-        recentSection.removeAllViews();
         recentBox.removeAllViews();
-        recentSection.addView(recentBox);
-
-        TextView head = new TextView(this);
-        head.setText("最近的压缩包");
-        head.setTextSize(15);
-        head.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        head.setTextColor(UiKit.TEXT);
-        head.setPadding(0, 0, 0, UiKit.dp(this, 10));
-        recentSection.addView(head, 0);
-
         if (!hasStorageAccess()) {
             TextView t = new TextView(this);
             t.setText("开启存储权限后，这里会列出手机里的压缩包。");
@@ -1535,30 +2356,39 @@ public class MainActivity extends Activity {
             final List<File> result = found;
 
             post(() -> {
-                recentBox.removeAllViews();
-                if (result.isEmpty()) {
-                    TextView t = new TextView(this);
-                    t.setText("这里还没找到压缩包。点上面的「选择压缩包」，或从文件管理器里选一个。");
-                    t.setTextSize(12);
-                    t.setTextColor(UiKit.TEXT_SUB);
-                    int ep = UiKit.dp(this, 18);
-                    t.setPadding(ep, ep, ep, ep);
-                    t.setBackground(UiKit.roundStroke(UiKit.CARD_BG, UiKit.dp(this, 14), UiKit.BORDER, UiKit.dp(this, 1)));
-                    recentBox.addView(t);
-                    return;
-                }
-                for (File f : result) recentBox.addView(recentRow(f));
+                recentFiles = result;
+                selectedRecent.clear();
+                renderRecent();
             });
         }).start();
     }
 
+    private void renderRecent() {
+        recentBox.removeAllViews();
+        if (recentFiles.isEmpty()) {
+            TextView t = new TextView(this);
+            t.setText("这里还没找到压缩包。点上面的「选择压缩包」，或从文件管理器里选一个。");
+            t.setTextSize(12);
+            t.setTextColor(UiKit.TEXT_SUB);
+            int ep = UiKit.dp(this, 18);
+            t.setPadding(ep, ep, ep, ep);
+            t.setBackground(UiKit.roundStroke(UiKit.CARD_BG, UiKit.dp(this, 14), UiKit.BORDER, UiKit.dp(this, 1)));
+            recentBox.addView(t);
+        } else {
+            for (File f : recentFiles) recentBox.addView(recentRow(f));
+        }
+        updateHistoryBar();
+    }
+
     private View recentRow(File f) {
+        boolean selected = selectedRecent.contains(f.getAbsolutePath());
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         int p = UiKit.dp(this, 14);
         row.setPadding(p, p, p, p);
-        row.setBackground(UiKit.roundStroke(UiKit.CARD_BG, UiKit.dp(this, 14), UiKit.BORDER, UiKit.dp(this, 1)));
+        row.setBackground(UiKit.roundStroke(selected ? UiKit.SOFT_BLUE : UiKit.CARD_BG,
+                UiKit.dp(this, 14), selected ? UiKit.BLUE : UiKit.BORDER, UiKit.dp(this, 1)));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = UiKit.dp(this, 10);
@@ -1575,9 +2405,9 @@ public class MainActivity extends Activity {
         icon.setText(ext);
         icon.setTextSize(11);
         icon.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        icon.setTextColor(UiKit.BLUE);
+        icon.setTextColor(selected ? Color.WHITE : UiKit.BLUE);
         icon.setGravity(Gravity.CENTER);
-        icon.setBackground(UiKit.round(UiKit.SOFT_BLUE, UiKit.dp(this, 10)));
+        icon.setBackground(UiKit.round(selected ? UiKit.BLUE : UiKit.SOFT_BLUE, UiKit.dp(this, 10)));
         row.addView(icon, new LinearLayout.LayoutParams(UiKit.dp(this, 42), UiKit.dp(this, 42)));
 
         LinearLayout mid = new LinearLayout(this);
@@ -1605,24 +2435,21 @@ public class MainActivity extends Activity {
         mid.addView(meta);
         row.addView(mid, midLp);
 
-        TextView arrow = new TextView(this);
-        arrow.setText("›");
-        arrow.setTextSize(20);
-        arrow.setTextColor(0xFF9AA1AC);
-        arrow.setPadding(UiKit.dp(this, 8), 0, 0, 0);
-        row.addView(arrow);
+        TextView check = new TextView(this);
+        check.setText(selected ? "✓" : "");
+        check.setTextSize(14);
+        check.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        check.setTextColor(Color.WHITE);
+        check.setGravity(Gravity.CENTER);
+        check.setBackground(UiKit.roundStroke(selected ? UiKit.BLUE : Color.WHITE,
+                UiKit.dp(this, 6), selected ? UiKit.BLUE : UiKit.BORDER, UiKit.dp(this, 1)));
+        row.addView(check, new LinearLayout.LayoutParams(UiKit.dp(this, 24), UiKit.dp(this, 24)));
 
         row.setOnClickListener(v -> {
-            new AlertDialog.Builder(this)
-                    .setTitle(f.getName())
-                    .setMessage("解压到：" + outRoot().getAbsolutePath())
-                    .setPositiveButton("开始解压", (d, w) -> {
-                        List<Uri> one = new ArrayList<>();
-                        one.add(Uri.fromFile(f));
-                        startQueue(one);
-                    })
-                    .setNegativeButton("取消", null)
-                    .show();
+            String path = f.getAbsolutePath();
+            if (selectedRecent.contains(path)) selectedRecent.remove(path);
+            else selectedRecent.add(path);
+            renderRecent();
         });
         return row;
     }
@@ -1726,7 +2553,7 @@ public class MainActivity extends Activity {
         box.setPadding(p, p, p, p);
 
         TextView name = new TextView(this);
-        name.setText("小白解压 · 手机版 v2.5.1");
+        name.setText("小白解压 · 手机版 v2.7.0");
         name.setTextSize(17);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         name.setTextColor(UiKit.TEXT);
@@ -1832,6 +2659,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         cancelled = true;
+        releasePasswordWait();
         super.onDestroy();
     }
 }
