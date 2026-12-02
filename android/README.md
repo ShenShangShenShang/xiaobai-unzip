@@ -1,4 +1,4 @@
-# 小白解压 · 手机版源码（v2.5.1）
+# 小白解压 · 手机版源码（v2.7.1）
 
 原生 Android（Java），包名 `com.shenshang.lvxia`。电脑版 + 手机版完整说明见仓库根 `README.md`。
 

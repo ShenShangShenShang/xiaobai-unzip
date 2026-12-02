@@ -257,7 +257,7 @@ public class MainActivity extends Activity {
         title.setTextColor(UiKit.TEXT);
         titles.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("解压 · 压缩　　手机版 v2.7.0");
+        sub.setText("解压 · 压缩　　手机版 v2.7.1");
         sub.setTextSize(12);
         sub.setTextColor(UiKit.TEXT_SUB);
         sub.setPadding(0, UiKit.dp(this, 2), 0, 0);
@@ -1120,6 +1120,16 @@ public class MainActivity extends Activity {
     }
 
     /** 探测失败不等于包坏了：.7z 由纯 Java 引擎照样能解，别在这里把包判死 */
+    /** 把刚输入的密码放到最前面；密码本里的旧密码继续保留。 */
+    private List<String> withEnteredPassword(List<String> base, String entered) {
+        List<String> out = new ArrayList<>(base);
+        if (entered != null && !entered.isEmpty()) {
+            out.remove(entered);
+            out.add(0, entered);
+        }
+        return out;
+    }
+
     private ArchiveEngine.Info probeRobust(ArchiveEngine.Source src, List<String> pwds, String name)
             throws Exception {
         boolean is7z = name.toLowerCase(Locale.US).endsWith(".7z") || Util.isSplitFirst(name);
@@ -1175,11 +1185,15 @@ public class MainActivity extends Activity {
                 }
                 usedPassword = entered;
                 asked = true;
-                pwds = pwdBook.ordered();
+                pwds = withEnteredPassword(pwdBook.ordered(), entered);
                 info = probeRobust(src, pwds, name);
                 if (info.code == ArchiveEngine.ERR_PASSWORD) {
-                    queueFail(name, "密码不正确，已跳过");
-                    return;
+                    // 有些 AES ZIP 的目录能被 libarchive 读到、但带密码仍不能探测；
+                    // 不在这里判死，直接让后面的 7-Zip 回退用这个密码尝试解。
+                    post(() -> appendLog("目录探测仍被加密挡住，直接用输入的密码尝试解压…"));
+                    info = new ArchiveEngine.Info();
+                    info.code = ArchiveEngine.OK;
+                    info.encrypted = true;
                 }
             }
             if (info.code != ArchiveEngine.OK) {
@@ -1213,7 +1227,7 @@ public class MainActivity extends Activity {
                 }
                 usedPassword = entered;
                 asked = true;
-                pwds = pwdBook.ordered();
+                pwds = withEnteredPassword(pwdBook.ordered(), entered);
                 dr = extractOnce(src, uri, name, pwds, info.entries);
                 if (dr.code == ArchiveEngine.ERR_PASSWORD) {
                     queueFail(name, "密码不正确，已跳过");
@@ -2553,7 +2567,7 @@ public class MainActivity extends Activity {
         box.setPadding(p, p, p, p);
 
         TextView name = new TextView(this);
-        name.setText("小白解压 · 手机版 v2.7.0");
+        name.setText("小白解压 · 手机版 v2.7.1");
         name.setTextSize(17);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         name.setTextColor(UiKit.TEXT);

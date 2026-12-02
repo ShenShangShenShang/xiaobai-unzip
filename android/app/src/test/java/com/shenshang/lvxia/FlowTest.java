@@ -27,7 +27,9 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * 完整流程回归：加密 7z + 密码本里有正确密码 → 一键解压成功，不弹密码框。
@@ -103,6 +105,19 @@ public class FlowTest {
         assertTrue("输出目录应该存在", root.isDirectory());
         assertTrue(new File(root, "src/a.txt").isFile());
         assertTrue("中文文件名要还原", new File(root, "src/中文 文件.txt").isFile());
+    }
+
+    @Test
+    public void 手动输入的密码要排到密码本最前面() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        Method m = MainActivity.class.getDeclaredMethod(
+                "withEnteredPassword", List.class, String.class);
+        m.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<String> out = (List<String>) m.invoke(a, Arrays.asList("旧密码"), "新密码");
+        assertEquals("新密码", out.get(0));
+        assertEquals("旧密码", out.get(1));
+        assertEquals(2, out.size());
     }
 
     @Test
