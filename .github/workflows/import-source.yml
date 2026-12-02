@@ -1,0 +1,41 @@
+name: Import final source
+
+on:
+  push:
+    paths:
+      - '.github/workflows/import-source.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync final source
+        env:
+          SOURCE_ZIP: https://aka.doubaocdn.com/s/nfxRUpjT1k
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 "$SOURCE_ZIP" -o /tmp/import-src.zip
+          rm -rf /tmp/import-src
+          mkdir -p /tmp/import-src
+          python3 - <<'PY'
+          import zipfile
+          zipfile.ZipFile('/tmp/import-src.zip').extractall('/tmp/import-src')
+          PY
+          rsync -a --delete /tmp/import-src/desktop/ desktop/
+          rsync -a --delete /tmp/import-src/android/ android/
+          cp /tmp/import-src/README.md README.md
+          git config user.name "ShenShangShenShang"
+          git config user.email "ShenShangShenShang@users.noreply.github.com"
+          git add -A
+          git commit -m "同步三端最终源码（2026-12-02）" || true
+          git push origin HEAD:main
+          git rm .github/workflows/import-source.yml
+          git commit -m "移除临时导入工作流"
+          git push origin HEAD:main
