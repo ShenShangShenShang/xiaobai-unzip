@@ -24,46 +24,39 @@ _TEMP_SUBDIR = ".xbyj_tmp"
 
 
 def _temp_root(near: Optional[str] = None) -> str:
-    """中间文件放哪：优先「压缩包所在盘」，其次剩余空间最大的非系统盘。
-    系统盘（C）能不放就不放——剥壳中间文件常有几个 GB。"""
-    sysdrive = os.path.splitdrive(os.path.abspath(tempfile.gettempdir()))[0].upper()
-    cands: List[str] = []
+    """中间文件只放两个地方：目的地所在盘，其次系统临时目录。
+    near 传目的地（解压输出目录）；不给就是系统临时目录。
+    两处都是用完即清，任务结束连 .xbyj_tmp 这个壳一起收掉。"""
+    sysroot = os.path.abspath(tempfile.gettempdir())
+    sysdrive = os.path.splitdrive(sysroot)[0].upper()
     if near:
         try:
             d0 = os.path.splitdrive(os.path.abspath(near))[0]
             if d0 and d0.upper() != sysdrive:
-                cands.append(os.path.join(d0 + os.sep, _TEMP_SUBDIR))
+                c = os.path.join(d0 + os.sep, _TEMP_SUBDIR)
+                os.makedirs(c, exist_ok=True)
+                probe = os.path.join(c, ".wtest")
+                with open(probe, "wb") as f:
+                    f.write(b"1")
+                os.remove(probe)
+                return c
         except Exception:
             pass
+    return sysroot
+
+
+def _rm_temp(d: str):
+    """删一个中间目录；如果它的父目录就是 .xbyj_tmp 且已经空了，连空壳一起收掉。"""
     try:
-        best, best_free = None, 0
-        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
-            root = f"{letter}:\\"
-            if (letter + ":").upper() == sysdrive:
-                continue
-            try:
-                if not os.path.isdir(root):
-                    continue
-                free = shutil.disk_usage(root).free
-            except Exception:
-                continue
-            if free > best_free:
-                best, best_free = root, free
-        if best:
-            cands.append(os.path.join(best, _TEMP_SUBDIR))
+        shutil.rmtree(d, ignore_errors=True)
     except Exception:
         pass
-    for c in cands:
+    parent = os.path.dirname(os.path.abspath(d))
+    if os.path.basename(parent) == _TEMP_SUBDIR:
         try:
-            os.makedirs(c, exist_ok=True)
-            probe = os.path.join(c, ".wtest")
-            with open(probe, "wb") as f:
-                f.write(b"1")
-            os.remove(probe)
-            return c
+            os.rmdir(parent)
         except Exception:
-            continue
-    return tempfile.gettempdir()
+            pass
 
 
 def _mk_temp(prefix: str, near: Optional[str] = None) -> str:
@@ -78,11 +71,7 @@ def _mk_temp(prefix: str, near: Optional[str] = None) -> str:
 def cleanup_temps():
     """清掉本次运行产生的临时目录。"""
     while _TEMP_DIRS:
-        d = _TEMP_DIRS.pop()
-        try:
-            shutil.rmtree(d, ignore_errors=True)
-        except Exception:
-            pass
+        _rm_temp(_TEMP_DIRS.pop())
 
 
 def temp_mark() -> int:
@@ -94,11 +83,7 @@ def cleanup_temps_since(mark: int):
     """只清 mark 之后新建的临时目录（一个解压任务结束就清，不管成功还是失败）。"""
     mark = max(0, int(mark))
     while len(_TEMP_DIRS) > mark:
-        d = _TEMP_DIRS.pop()
-        try:
-            shutil.rmtree(d, ignore_errors=True)
-        except Exception:
-            pass
+        _rm_temp(_TEMP_DIRS.pop())
 
 
 def _stale_roots() -> List[str]:
@@ -873,9 +858,10 @@ class SevenZip:
         return parse_7z_body(err), err
 
     # ---------- 伪装识别 + 改名重试 ----------
-    def smart_open(self, archive: str, passwords: List[str]) -> Dict:
+    def smart_open(self, archive: str, passwords: List[str], dest: Optional[str] = None) -> Dict:
         """
         小白化入口：原样试 → 剥外壳 → 改名重试 → 说人话的失败说明。
+        dest 是目的地（解压输出目录），给了就把中间文件放在目的地盘，没给就放系统临时目录。
         返回 {code, mode, real_format, matched_password, entries, archive_used, message, shell}
         """
         result = {"code": ERR_NOT_ARCHIVE, "mode": "", "real_format": None,
@@ -892,7 +878,7 @@ class SevenZip:
             # 1a. Python 库可解的外壳：lz4 / zstd / gzip / bzip2 / xz
             shell = detect_shell(inner)
             if shell:
-                tmpdir = _mk_temp("p7shell_", inner)
+                tmpdir = _mk_temp("p7shell_", dest)
                 nxt = unwrap_shell(inner, shell, tmpdir)
                 if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                     shell_chain.append(SHELL_NAMES.get(shell, shell))
@@ -901,7 +887,7 @@ class SevenZip:
                 # 解不动就往下走 7z 兜底
             # 1b. 7z 原生能解的单流容器：cab / tar / lzma / z
             ext = os.path.splitext(inner)[1].lower()
-            tmpdir = _mk_temp("p7wrap_", inner)
+            tmpdir = _mk_temp("p7wrap_", dest)
             nxt = self.unwrap_with_7z(inner, tmpdir)
             if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                 shell_chain.append(ext or "未知容器")
@@ -963,7 +949,7 @@ class SevenZip:
         fmt = sniff_format(archive)
         if fmt and not result["real_format"]:
             result["real_format"] = fmt
-        tmpdir = _mk_temp("p7sniff_", archive)
+        tmpdir = _mk_temp("p7sniff_", dest)
         locked = None
         for ext in ("zip", "7z", "rar"):
             tmp = os.path.join(tmpdir, os.path.basename(archive) + "." + ext)

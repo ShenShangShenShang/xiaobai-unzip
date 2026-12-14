@@ -1643,7 +1643,7 @@ class App:
         try:
             # 浏览时剥出来的内层包可能已经被清掉了（比如上次任务收尾），重新剥一次
             if not archive_used or not os.path.isfile(archive_used):
-                res = self.sz.smart_open(self.archive, self.book.ordered())
+                res = self.sz.smart_open(self.archive, self.book.ordered(), dest=out)
                 if res["code"] == OK and res["archive_used"]:
                     archive_used = res["archive_used"]
                     self.archive_used = archive_used
