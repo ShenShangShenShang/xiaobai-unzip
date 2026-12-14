@@ -1,0 +1,19 @@
+name: rel2
+on:
+  push:
+    paths:
+      - '.sync/t2.txt'
+permissions:
+  contents: write
+jobs:
+  rel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsSL "https://aka.doubaocdn.com/s/XNUIbQjDq6" -o "xiaobai-unzip-v2.8.2.exe"
+          ls -l "xiaobai-unzip-v2.8.2.exe"
+          sha256sum "xiaobai-unzip-v2.8.2.exe" > "xiaobai-unzip-v2.8.2.exe.sha256"
+          gh release create v2.8.2 "xiaobai-unzip-v2.8.2.exe" "xiaobai-unzip-v2.8.2.exe.sha256" --title "v2.8.2 中间文件不再写 C 盘" --notes-file RELEASE_NOTES-v2.8.2.md
