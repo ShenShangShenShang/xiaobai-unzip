@@ -52,7 +52,7 @@ except Exception:
 from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, Entry,
                   find_archives_in, out_dir_for, delete_with_volumes,
                   scan_password_hints, first_volume, split_volume,
-                  cleanup_temps, cleanup_stale_temps)
+                  cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
 # 进阶版才带壁纸包解析（Wallpaper Engine 的 scene.pkg）；精简版不导入
@@ -1250,29 +1250,37 @@ class App:
         for i, p in enumerate(paths):
             self._last_pwd_reason = ""
             self._last_extract_error = ""
+            mark = temp_mark()          # 每个包自己一段中间文件，解完就清
             self._push_progress("total", int(i * seg), f"{i + 1}/{n}  {os.path.basename(p)[:16]}")
             self._push_progress("cur", 0, "")
             self.log(f"[{i + 1}/{n}] {os.path.basename(p)}")
-            res = self.sz.smart_open(p, self.book.ordered())
-            if res["code"] == ERR_PASSWORD:
-                pwd = self._ask_pwd_loop(p)
-                if pwd is None:
-                    fails.append((p, self._last_pwd_reason or "没提供密码"))
+            try:
+                res = self.sz.smart_open(p, self.book.ordered())
+                if res["code"] == ERR_PASSWORD:
+                    pwd = self._ask_pwd_loop(p)
+                    if pwd is None:
+                        fails.append((p, self._last_pwd_reason or "没提供密码"))
+                        continue
+                    res = self.sz.smart_open(p, [pwd])
+                if res["code"] != OK:
+                    first = (res["message"] or "解不开").splitlines()[0][:40]
+                    fails.append((p, first))
+                    self.log(f"   跳过：{first}")
                     continue
-                res = self.sz.smart_open(p, [pwd])
-            if res["code"] != OK:
-                first = (res["message"] or "解不开").splitlines()[0][:40]
-                fails.append((p, first))
-                self.log(f"   跳过：{first}")
-                continue
-            out = default_out_dir(p, res["entries"])
-            got = self._run_deep_extract(out, None, res["archive_used"],
-                                         res["matched_password"] or "", show_done=False,
-                                         base=i * seg, span=seg)
-            if got:
-                ok_n += 1
-            else:
-                fails.append((p, self._last_extract_error or "解压失败"))
+                out = default_out_dir(p, res["entries"])
+                got = self._run_deep_extract(out, None, res["archive_used"],
+                                             res["matched_password"] or "", show_done=False,
+                                             base=i * seg, span=seg)
+                if got:
+                    ok_n += 1
+                else:
+                    fails.append((p, self._last_extract_error or "解压失败"))
+            except Exception:
+                import traceback
+                self.log("   这个包解压时出错了：\n" + traceback.format_exc())
+                fails.append((p, "解压时出错"))
+            finally:
+                cleanup_temps_since(mark)
 
         self._push_progress("total", 100, "完成")
         self._push_progress("cur", 100, "完成")
@@ -1630,8 +1638,16 @@ class App:
     MAX_DEPTH = 5
 
     def _extract_worker(self, out, items, archive_used, password):
-        """解压线程入口：一路递归解到底"""
+        """解压线程入口：一路递归解到底。收工时把这次任务产生的中间文件清干净。"""
+        mark = temp_mark()
         try:
+            # 浏览时剥出来的内层包可能已经被清掉了（比如上次任务收尾），重新剥一次
+            if not archive_used or not os.path.isfile(archive_used):
+                res = self.sz.smart_open(self.archive, self.book.ordered())
+                if res["code"] == OK and res["archive_used"]:
+                    archive_used = res["archive_used"]
+                    self.archive_used = archive_used
+                    self.password = res["matched_password"] or self.password
             self._run_deep_extract(out, items, archive_used, password)
         except Exception:
             import traceback
@@ -1642,6 +1658,8 @@ class App:
                 self.busy(False)
                 messagebox.showwarning("解压失败", tb.splitlines()[-1])
             self.msg_q.put(done_err)
+        finally:
+            cleanup_temps_since(mark)
 
     def _run_deep_extract(self, out, items, archive_used, password, show_done=True,
                           base=0.0, span=100.0):

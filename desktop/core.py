@@ -85,6 +85,22 @@ def cleanup_temps():
             pass
 
 
+def temp_mark() -> int:
+    """记一个位置，配合 cleanup_temps_since 用：一次任务用完就把这段临时目录删掉。"""
+    return len(_TEMP_DIRS)
+
+
+def cleanup_temps_since(mark: int):
+    """只清 mark 之后新建的临时目录（一个解压任务结束就清，不管成功还是失败）。"""
+    mark = max(0, int(mark))
+    while len(_TEMP_DIRS) > mark:
+        d = _TEMP_DIRS.pop()
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+
+
 def _stale_roots() -> List[str]:
     roots = [tempfile.gettempdir()]
     for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
