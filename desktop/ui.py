@@ -52,7 +52,7 @@ except Exception:
 from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, Entry,
                   find_archives_in, out_dir_for, delete_with_volumes,
                   scan_password_hints, first_volume, split_volume,
-                  DirProgress, locate_entry)
+                  cleanup_temps, cleanup_stale_temps)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
 # 进阶版才带壁纸包解析（Wallpaper Engine 的 scene.pkg）；精简版不导入
@@ -63,14 +63,6 @@ if os.environ.get("XBYJ_EDITION", "full") != "lite":
     except Exception:
         wepkg = None
 
-
-def _snap_files(root):
-    """目录下现有文件集合。只 walk、不做文件头嗅探，比逐个判定快得多。"""
-    s = set()
-    for r, _d, fs in os.walk(root):
-        for f in fs:
-            s.add(os.path.join(r, f))
-    return s
 
 APP_TITLE = "小白解压"
 BG = "#ffffff"
@@ -1085,6 +1077,7 @@ class App:
                 self._tray.stop()
         except Exception:
             pass
+        cleanup_temps()
         try:
             self.root.destroy()
         except Exception:
@@ -1666,9 +1659,6 @@ class App:
             out = out + "_解压"
             os.makedirs(out, exist_ok=True)
 
-        # 解压前这个目录里已经存在的包不算「我们解出来的」，不碰它们
-        pre_existing = {os.path.abspath(p) for p in find_archives_in(out)}
-
         layer = 1
         # 选了分卷里的任意一卷（part2/part3/.r01…）都自动改用第一卷，
         # 否则 7z 会把它当成单卷打开，报「无法作为压缩包打开」
@@ -1679,6 +1669,8 @@ class App:
         cur = [os.path.abspath(archive_used)]
         processed = set()
         final_archives = set()
+        n_files = 0
+        total_bytes = 0
         discovered = 1                      # 已发现的层数，发现新嵌套包就 +1
         self._push_progress("cur", 0, "")
         self._push_progress("total", int(base), "开始")
@@ -1699,7 +1691,6 @@ class App:
                     continue
                 processed.add(arc)
                 dst = out if layer == 1 else out_dir_for(arc)
-                before = _snap_files(dst)
                 # 进度换算都在 _extract_one_layer 内部做，别在外面再包一层
                 dual = self._mk_dual_progress(pkg=os.path.basename(arc),
                                               base=l_base + l_span * i_arc / n_arc,
@@ -1716,10 +1707,15 @@ class App:
                 if layer >= 2:
                     n = delete_with_volumes(arc)
                     self.log(f"   ↳ 已清掉中间包 {os.path.basename(arc)}（连同分卷共 {n} 个文件）")
-                found = find_archives_in(dst, skip=pre_existing, only_files=_snap_files(dst) - before)
+                # 只嗅探这一层真正产出的文件：条目清单直接映射成路径，
+                # 不再对输出目录做整目录快照（输出目录可能是几十万个文件的老库）
+                outs, nf, nb = self._layer_outputs(arc, dst)
+                n_files += nf
+                total_bytes += nb
+                found = find_archives_in(dst, skip=processed, only_files=outs)
                 for a in found:
                     ap = os.path.abspath(a)
-                    if ap not in processed:
+                    if ap not in processed and os.path.isfile(ap):
                         nxt.append(ap)
             cur = nxt
             if cur:
@@ -1729,18 +1725,6 @@ class App:
             layer += 1
             if cur and layer > self.MAX_DEPTH:
                 final_archives = set(cur)
-
-        # 统计最终产物
-        n_files = 0
-        total_bytes = 0
-        for root_, _d, fs in os.walk(out):
-            for f in fs:
-                p = os.path.join(root_, f)
-                try:
-                    total_bytes += os.path.getsize(p)
-                    n_files += 1
-                except Exception:
-                    pass
 
         extra = ""
         if final_archives:
@@ -1757,13 +1741,14 @@ class App:
         verified_ok = None
         if self.verify_unzip_var.get() and not (wepkg is not None and wepkg.is_pkg(archive_used)):
             self._push_progress("total", 100, "校验中")
-            self.log("开始校验：按包内清单逐条比对大小与 CRC…")
+            self.log("开始校验：普通包逐条比对大小与 CRC，加密包由 7z 整包解密自检…")
 
             def vprog(n, name):
-                self._push_progress("cur", 0, f"校验 {n} 个：{name[:18]}")
+                # 校验时不要把进度条打回 0，保持在满格，只换文字
+                self._push_progress("cur", 100, f"校验 {n} 个：{name[:18]}")
 
             vok, vmsg = self.sz.verify_extracted(archive_used, out, items,
-                                                 password or "", progress=vprog)
+                                                 self.password or password or "", progress=vprog)
             verified_ok = vok
             verify_note = "\n\n【校验通过】" + vmsg if vok else "\n\n【校验失败】" + vmsg
             self.log(("校验通过：" if vok else "校验失败：") + vmsg)
@@ -1791,22 +1776,6 @@ class App:
             self.msg_q.put(done_ok)
         return True
 
-    def _pkg_uncompressed(self, archive):
-        """本包解开后大概多少字节，用来算进度"""
-        try:
-            c, ents, _ = self.sz.list_entries(archive, self.password or "")
-            if c == OK and ents:
-                tot = sum(int(getattr(e, "size", 0) or 0) for e in ents
-                          if not getattr(e, "is_dir", False))
-                if tot > 0:
-                    return tot, ents
-        except Exception:
-            pass
-        try:
-            return max(1, os.path.getsize(archive) * 2), []
-        except Exception:
-            return 1, []
-
     def _extract_pkg_one(self, archive, dst, items, progress=None):
         """壁纸包解析：wepkg 自己解 .tex，不需要密码，也不会有嵌套包"""
         def cb(n, name=""):
@@ -1832,41 +1801,43 @@ class App:
             return False, None
         return True, None
 
-    def _dir_bytes(self, d):
-        tot = 0
-        for r_, _x, fs in os.walk(d):
-            for f in fs:
-                try:
-                    tot += os.path.getsize(os.path.join(r_, f))
-                except Exception:
-                    pass
-        return tot
+    def _layer_outputs(self, arc, dst):
+        """本层压缩包的条目清单 → dst 下的绝对路径集合（顺带给出条目数与解压后字节数）。
+        嵌套包只可能出自这些条目，所以不需要再对输出目录做整目录扫描。
+        拿不到清单（包头加密、包损坏）时返回 None，交给 find_archives_in 自己扫。"""
+        try:
+            c, ents, _ = self.sz.list_entries(arc, self.password or "")
+        except Exception:
+            return None, 0, 0
+        if c != OK or not ents:
+            return None, 0, 0
+        files = set()
+        nf = nb = 0
+        for e in ents:
+            if getattr(e, "is_dir", False):
+                continue
+            raw = (getattr(e, "path", "") or "").replace("\\", "/").lstrip("./")
+            if not raw or raw.startswith("../"):
+                continue
+            files.add(os.path.abspath(os.path.join(dst, *raw.split("/"))))
+            nf += 1
+            nb += max(0, int(getattr(e, "size", 0) or 0))
+        return (files or None), nf, nb
 
     def _extract_one_layer(self, archive, dst, items, progress=None):
         """解一层。密码本没命中就弹框问用户，输对了自动存进密码本。返回 (成功?, 密码)"""
         self._last_pwd_reason = ""
         self._last_extract_error = ""
-        os.makedirs(dst, exist_ok=True)
+        try:
+            os.makedirs(dst, exist_ok=True)
+        except FileExistsError:
+            # 目标位置被一个同名普通文件占了（exist_ok 挡不住这种情况）
+            dst = dst + "_解压"
+            os.makedirs(dst, exist_ok=True)
         # 壁纸包（scene.pkg）不走 7z，交给 wepkg 自己解
         if wepkg is not None and wepkg.is_pkg(archive):
             return self._extract_pkg_one(archive, dst, items, progress)
-        total_bytes, ents = self._pkg_uncompressed(archive)
-        base_size = self._dir_bytes(dst)   # 已有文件不算我们的进度
-
-        # 按包内顺序排出每个文件的起点，用来把落盘字节换算成「当前文件」进度
-        seq = []
-        acc = 0
-        for e in ents or []:
-            if getattr(e, "is_dir", False):
-                continue
-            raw = (getattr(e, "path", "") or "").replace("\\", "/").lstrip("./")
-            if not raw:
-                continue
-            sz = max(0, int(getattr(e, "size", 0) or 0))
-            seq.append((os.path.basename(raw), acc, sz))
-            acc += sz
-
-        st = {"total": 0, "cur": 0, "name": "", "idx": 0, "zbx": 0}
+        st = {"total": 0, "cur": 0, "name": ""}
 
         def _emit():
             if not progress:
@@ -1882,31 +1853,11 @@ class App:
                 pass
 
         def on_7z(pct, name=""):
-            st["zbx"] = pct
+            st["total"] = pct
+            st["cur"] = pct
             if name:
-                base = os.path.basename(name.replace("\\", "/"))
-                st["name"] = base
-                for i, (b, _s, _z) in enumerate(seq):
-                    if b == base:
-                        st["idx"] = i
-                        break
-            if not st["total"] and pct:
-                st["total"] = pct
+                st["name"] = os.path.basename(name.replace("\\", "/"))
             _emit()
-
-        def on_dir(p, got=0):
-            st["total"] = max(st["total"], p)
-            if seq and got:
-                idx, cpct = locate_entry(seq, got)
-                st["idx"] = idx
-                if not st["name"]:
-                    st["name"] = seq[idx][0]
-                st["cur"] = cpct
-            else:
-                st["cur"] = p
-            _emit()
-
-        watcher = DirProgress(dst, total_bytes, on_dir, baseline=base_size).start()
 
         # 候选密码 = 密码本 + 同目录说明文件里写的「解压码：xxx」
         cands = list(self.book.ordered())
@@ -1920,11 +1871,8 @@ class App:
                 if h not in cands:
                     cands.append(h)
 
-        try:
-            code, pwd, msg = self.sz.extract_with_passwords(
-                archive, dst, cands, items, on_7z)
-        finally:
-            watcher.stop(final_pct=100)
+        code, pwd, msg = self.sz.extract_with_passwords(
+            archive, dst, cands, items, on_7z)
 
         if code == ERR_PASSWORD:
             tip = ("密码本里没有能解开的密码。\n"
@@ -2614,6 +2562,7 @@ endlocal
 
 
 def main():
+    cleanup_stale_temps()      # 上次崩溃/别的实例留下的剥壳残留，可能好几个 GB
     root = None
     if HAS_DND:
         try:

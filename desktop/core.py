@@ -17,6 +17,45 @@ from typing import Optional, List, Dict
 
 # ---------------------------------------------------------------- 常量
 
+# 剥壳时解出来的中间文件可能有几个 GB，都记在这里，退出/启动时统一清掉
+_TEMP_DIRS: List[str] = []
+_TEMP_PREFIXES = ("p7shell_", "p7wrap_", "p7sniff_")
+
+
+def _mk_temp(prefix: str) -> str:
+    d = tempfile.mkdtemp(prefix=prefix)
+    _TEMP_DIRS.append(d)
+    return d
+
+
+def cleanup_temps():
+    """清掉本次运行产生的临时目录。"""
+    while _TEMP_DIRS:
+        d = _TEMP_DIRS.pop()
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def cleanup_stale_temps(hours: int = 24):
+    """清别的实例/上次崩溃留下的临时目录。只动够老的，避免撞上正在用的。"""
+    tmp = tempfile.gettempdir()
+    now = time.time()
+    try:
+        names = os.listdir(tmp)
+    except Exception:
+        return
+    for name in names:
+        if not name.startswith(_TEMP_PREFIXES):
+            continue
+        p = os.path.join(tmp, name)
+        try:
+            if now - os.path.getmtime(p) > hours * 3600:
+                shutil.rmtree(p, ignore_errors=True)
+        except Exception:
+            pass
+
 MAGIC_SIGS = [
     (b"PK\x03\x04", "zip"),
     (b"PK\x05\x06", "zip"),
@@ -475,9 +514,12 @@ class SevenZip:
             return OK, entries, err
         return parse_7z_body(err), [], err
 
-    def test(self, archive: str, password: str = "") -> (int, str):
-        """整包校验，成功判据只看返回码 0。"""
-        r = run_7z(self.exe, ["t", "-sccUTF-8", f"-p{password}", "-y", "--", archive])
+    def test(self, archive: str, password: str = "", items=None) -> (int, str):
+        """整包（或指定条目）校验，成功判据只看返回码 0。"""
+        args = ["t", "-sccUTF-8", f"-p{password}", "-y", "--", archive]
+        if items:
+            args += list(items)
+        r = run_7z(self.exe, args)
         err = (r.stderr + b"\n" + r.stdout).decode("utf-8", "ignore")
         if r.returncode == 0:
             return OK, err
@@ -511,8 +553,24 @@ class SevenZip:
         sel = None
         if items:
             sel = [str(i).replace("\\", "/").strip("/") for i in items]
-        ok_n = bad_n = nocrc_n = 0
+        ok_n = bad_n = nocrc_n = enc_n = 0
         problems = []
+        enc_any = any(getattr(e, "encrypted", False) for e in ents)
+        if enc_any:
+            # RAR5 加密条目：7z 在列表里报的那个 CRC 不是明文 CRC（拿正确密码
+            # 解出来也对不上），逐条复算必然全红。改成让 7z 自己整包测试——
+            # 它会解密、逐条验 CRC，返回码为 0 就说明包和解出来的内容都对。
+            if progress:
+                progress(0, "加密包整包测试中…")
+            sel_paths = [e.path for e in ents
+                         if not e.is_dir and (not sel or any(
+                             str(e.path).replace("\\", "/").lstrip("./") == s
+                             or str(e.path).replace("\\", "/").lstrip("./").startswith(s + "/")
+                             for s in sel))]
+            tc, tmsg = self.test(archive, password, sel_paths)
+            if tc != OK:
+                return False, ("加密包自检没通过（7z 整包测试报错）：\n"
+                               + (tmsg or "")[-300:])
         for e in ents:
             if e.is_dir:
                 continue
@@ -534,7 +592,10 @@ class SevenZip:
                 bad_n += 1
                 problems.append(f"{p}  大小不符 {sz}/{e.size}")
                 continue
-            if e.crc:
+            # RAR5 加密条目上 7z 报的这个 CRC 不是明文 CRC（拿正确密码解出来也
+            # 对不上），只有大小可信；这类条目在解压时 7z 已逐条验过 CRC，
+            # 校验阶段就只比大小，免得整包报「全部不符」。
+            if e.crc and not e.encrypted:
                 got = self.crc32_file(local)
                 if got is None:
                     bad_n += 1
@@ -544,6 +605,8 @@ class SevenZip:
                     bad_n += 1
                     problems.append(f"{p}  CRC 不符 {got:08X}/{e.crc}")
                     continue
+            elif e.encrypted:
+                enc_n += 1
             else:
                 nocrc_n += 1
             ok_n += 1
@@ -553,6 +616,9 @@ class SevenZip:
         head = f"校验 {total} 个文件：通过 {ok_n}，失败 {bad_n}"
         if nocrc_n:
             head += f"（其中 {nocrc_n} 个包内没记 CRC，只比了大小）"
+        if enc_n:
+            head += (f"（另有 {enc_n} 个是加密条目，它们的 CRC 在包外没法复算，"
+                     "逐条只比了大小；整包已由 7z 解密自检过）")
         if problems:
             head += "\n" + "\n".join(problems[:20])
             if len(problems) > 20:
@@ -640,8 +706,10 @@ class SevenZip:
         missing = self.check_volumes(archive)
         if missing:
             return ERR_MISSING_VOL, f"分卷不全，少了这一卷：{missing}"
-        # 记下解压前的状态：失败时把本次留下的残缺文件清掉，不留垃圾
-        snap = _snapshot_dir(out_dir)
+        # 记下解压前的状态不经济（输出目录可能是几十万文件的老库），
+        # 失败回滚改成按包内清单逐条对，见 _rollback_partials
+        snap = None
+        start_ts = time.time()
         expected = None
         try:
             _c, _ents, _e = self.list_entries(archive, password)
@@ -661,7 +729,7 @@ class SevenZip:
                 except Exception:
                     pass
             return OK, err
-        removed = _rollback_partials(out_dir, snap, expected)
+        removed = _rollback_partials(out_dir, snap, expected, start_ts)
         if removed:
             err = (err or "") + f"\n（已清理 {len(removed)} 个没解完整的残留文件）"
         return parse_7z_body(err), err
@@ -749,7 +817,7 @@ class SevenZip:
             # 1a. Python 库可解的外壳：lz4 / zstd / gzip / bzip2 / xz
             shell = detect_shell(inner)
             if shell:
-                tmpdir = tempfile.mkdtemp(prefix="p7shell_")
+                tmpdir = _mk_temp("p7shell_")
                 nxt = unwrap_shell(inner, shell, tmpdir)
                 if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                     shell_chain.append(SHELL_NAMES.get(shell, shell))
@@ -758,7 +826,7 @@ class SevenZip:
                 # 解不动就往下走 7z 兜底
             # 1b. 7z 原生能解的单流容器：cab / tar / lzma / z
             ext = os.path.splitext(inner)[1].lower()
-            tmpdir = tempfile.mkdtemp(prefix="p7wrap_")
+            tmpdir = _mk_temp("p7wrap_")
             nxt = self.unwrap_with_7z(inner, tmpdir)
             if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                 shell_chain.append(ext or "未知容器")
@@ -820,7 +888,7 @@ class SevenZip:
         fmt = sniff_format(archive)
         if fmt and not result["real_format"]:
             result["real_format"] = fmt
-        tmpdir = tempfile.mkdtemp(prefix="p7sniff_")
+        tmpdir = _mk_temp("p7sniff_")
         locked = None
         for ext in ("zip", "7z", "rar"):
             tmp = os.path.join(tmpdir, os.path.basename(archive) + "." + ext)
@@ -996,13 +1064,23 @@ def out_dir_for(archive: str) -> str:
     name = os.path.basename(archive)
     vol = split_volume(name)
     if vol:
-        return os.path.join(d, vol[0] or "解压输出")
-    stem = name
-    for suf in ARCHIVE_SUFFIXES:
-        if stem.lower().endswith(suf) and len(stem) > len(suf):
-            stem = stem[: -len(suf)]
-            break
-    return os.path.join(d, stem or "解压输出")
+        out = os.path.join(d, vol[0] or "解压输出")
+    else:
+        stem = name
+        for suf in ARCHIVE_SUFFIXES:
+            if stem.lower().endswith(suf) and len(stem) > len(suf):
+                stem = stem[: -len(suf)]
+                break
+        out = os.path.join(d, stem or "解压输出")
+    # 同名位置已经被一个普通文件占了（多半是把数据文件误判成包），
+    # 就别跟它抢名字，否则 os.makedirs 会抛 WinError 183
+    if os.path.exists(out) and not os.path.isdir(out):
+        base = out
+        n = 2
+        while os.path.exists(out) and not os.path.isdir(out):
+            out = f"{base}_{n}"
+            n += 1
+    return out
 
 
 # 这些后缀本质是 zip 结构，但语义上是「普通数据文件」，不是待解压的包。
@@ -1035,44 +1113,49 @@ def _snapshot_dir(root: str, cap: int = 200000) -> Optional[Dict[str, int]]:
     return snap
 
 
-def _rollback_partials(root: str, snap: Dict[str, int], expected: Optional[Dict[str, int]]) -> List[str]:
-    """解压失败后，把本次新产生、但明显不完整（0 字节，或大小与包内清单不符）的文件删掉。
-    原来就在的文件一律不碰。"""
+def _rollback_partials(root: str, snap: Optional[Dict[str, int]],
+                       expected: Optional[Dict[str, int]], since: float = 0.0) -> List[str]:
+    """解压失败后，把本次解出来但没解完整的文件删掉，不留垃圾。
+    只按包内清单逐条查（几十万文件的老目录也扫得动），
+    解压前就在、大小又没变的文件一律不碰。"""
     removed: List[str] = []
-    if snap is None:
+    if not expected:
         return removed
-    for r_, _d, fs in os.walk(root):
-        for f in fs:
-            p = os.path.join(r_, f)
-            if p in snap:
+    root_abs = os.path.abspath(root)
+    for rel, want in expected.items():
+        p = os.path.join(root, *[s for s in str(rel).split("/") if s])
+        try:
+            if not os.path.isfile(p):
                 continue
+            got = os.path.getsize(p)
+        except OSError:
+            continue
+        if snap is not None and snap.get(p) == got:
+            continue                      # 解压前就是这个大小，不是我们弄的
+        if since:
             try:
-                got = os.path.getsize(p)
-            except OSError:
-                continue
-            want = None
-            if expected:
-                rel = os.path.relpath(p, root).replace("\\", "/")
-                want = expected.get(rel)
-            if want is not None:
-                if got == want:
-                    continue      # 这个文件是完整的，留着
-            elif got > 0:
-                continue          # 不知道预期大小，只敢删 0 字节的
-            try:
-                os.remove(p)
-                removed.append(p)
+                if os.path.getmtime(p) < since - 2:
+                    continue              # 老文件，别动
             except OSError:
                 pass
-    # 顺手收掉这次建出来的空文件夹
-    for r_, _d, fs in os.walk(root, topdown=False):
-        if os.path.abspath(r_) == os.path.abspath(root):
-            continue
+        if want and got == want:
+            continue                      # 完整，留着
         try:
-            if not os.listdir(r_):
-                os.rmdir(r_)
+            os.remove(p)
+            removed.append(p)
         except OSError:
             pass
+    # 顺手收掉因此变空的目录（只往上收到解压目标为止）
+    for rel in expected:
+        d = os.path.dirname(os.path.join(root, *[s for s in str(rel).split("/") if s]))
+        while d and os.path.abspath(d) != root_abs and os.path.abspath(d).startswith(root_abs):
+            try:
+                if os.listdir(d):
+                    break
+                os.rmdir(d)
+            except OSError:
+                break
+            d = os.path.dirname(d)
     return removed
 
 
@@ -1087,9 +1170,13 @@ def find_archives_in(dirpath: str, skip: Optional[set] = None,
         cand = list(only_files)
     elif os.path.isdir(dirpath):
         cand = []
+        # 输出目录可能是几十万个文件的老库，整目录 walk 太贵：给个时间预算
+        deadline = time.time() + 5.0
         for root_, _dirs, files in os.walk(dirpath):
             for f in files:
                 cand.append(os.path.join(root_, f))
+            if time.time() > deadline:
+                break
     else:
         return found
     for p in cand:
