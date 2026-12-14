@@ -20,10 +20,57 @@ from typing import Optional, List, Dict
 # 剥壳时解出来的中间文件可能有几个 GB，都记在这里，退出/启动时统一清掉
 _TEMP_DIRS: List[str] = []
 _TEMP_PREFIXES = ("p7shell_", "p7wrap_", "p7sniff_")
+_TEMP_SUBDIR = ".xbyj_tmp"
 
 
-def _mk_temp(prefix: str) -> str:
-    d = tempfile.mkdtemp(prefix=prefix)
+def _temp_root(near: Optional[str] = None) -> str:
+    """中间文件放哪：优先「压缩包所在盘」，其次剩余空间最大的非系统盘。
+    系统盘（C）能不放就不放——剥壳中间文件常有几个 GB。"""
+    sysdrive = os.path.splitdrive(os.path.abspath(tempfile.gettempdir()))[0].upper()
+    cands: List[str] = []
+    if near:
+        try:
+            d0 = os.path.splitdrive(os.path.abspath(near))[0]
+            if d0 and d0.upper() != sysdrive:
+                cands.append(os.path.join(d0 + os.sep, _TEMP_SUBDIR))
+        except Exception:
+            pass
+    try:
+        best, best_free = None, 0
+        for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            root = f"{letter}:\\"
+            if (letter + ":").upper() == sysdrive:
+                continue
+            try:
+                if not os.path.isdir(root):
+                    continue
+                free = shutil.disk_usage(root).free
+            except Exception:
+                continue
+            if free > best_free:
+                best, best_free = root, free
+        if best:
+            cands.append(os.path.join(best, _TEMP_SUBDIR))
+    except Exception:
+        pass
+    for c in cands:
+        try:
+            os.makedirs(c, exist_ok=True)
+            probe = os.path.join(c, ".wtest")
+            with open(probe, "wb") as f:
+                f.write(b"1")
+            os.remove(probe)
+            return c
+        except Exception:
+            continue
+    return tempfile.gettempdir()
+
+
+def _mk_temp(prefix: str, near: Optional[str] = None) -> str:
+    try:
+        d = tempfile.mkdtemp(prefix=prefix, dir=_temp_root(near))
+    except Exception:
+        d = tempfile.mkdtemp(prefix=prefix)
     _TEMP_DIRS.append(d)
     return d
 
@@ -38,23 +85,35 @@ def cleanup_temps():
             pass
 
 
-def cleanup_stale_temps(hours: int = 24):
-    """清别的实例/上次崩溃留下的临时目录。只动够老的，避免撞上正在用的。"""
-    tmp = tempfile.gettempdir()
-    now = time.time()
-    try:
-        names = os.listdir(tmp)
-    except Exception:
-        return
-    for name in names:
-        if not name.startswith(_TEMP_PREFIXES):
-            continue
-        p = os.path.join(tmp, name)
+def _stale_roots() -> List[str]:
+    roots = [tempfile.gettempdir()]
+    for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        p = os.path.join(f"{letter}:\\", _TEMP_SUBDIR)
         try:
-            if now - os.path.getmtime(p) > hours * 3600:
-                shutil.rmtree(p, ignore_errors=True)
+            if os.path.isdir(p):
+                roots.append(p)
         except Exception:
             pass
+    return roots
+
+
+def cleanup_stale_temps(hours: int = 24):
+    """清别的实例/上次崩溃留下的临时目录。只动够老的，避免撞上正在用的。"""
+    now = time.time()
+    for tmp in _stale_roots():
+        try:
+            names = os.listdir(tmp)
+        except Exception:
+            continue
+        for name in names:
+            if not name.startswith(_TEMP_PREFIXES):
+                continue
+            p = os.path.join(tmp, name)
+            try:
+                if now - os.path.getmtime(p) > hours * 3600:
+                    shutil.rmtree(p, ignore_errors=True)
+            except Exception:
+                pass
 
 MAGIC_SIGS = [
     (b"PK\x03\x04", "zip"),
@@ -817,7 +876,7 @@ class SevenZip:
             # 1a. Python 库可解的外壳：lz4 / zstd / gzip / bzip2 / xz
             shell = detect_shell(inner)
             if shell:
-                tmpdir = _mk_temp("p7shell_")
+                tmpdir = _mk_temp("p7shell_", inner)
                 nxt = unwrap_shell(inner, shell, tmpdir)
                 if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                     shell_chain.append(SHELL_NAMES.get(shell, shell))
@@ -826,7 +885,7 @@ class SevenZip:
                 # 解不动就往下走 7z 兜底
             # 1b. 7z 原生能解的单流容器：cab / tar / lzma / z
             ext = os.path.splitext(inner)[1].lower()
-            tmpdir = _mk_temp("p7wrap_")
+            tmpdir = _mk_temp("p7wrap_", inner)
             nxt = self.unwrap_with_7z(inner, tmpdir)
             if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                 shell_chain.append(ext or "未知容器")
@@ -888,7 +947,7 @@ class SevenZip:
         fmt = sniff_format(archive)
         if fmt and not result["real_format"]:
             result["real_format"] = fmt
-        tmpdir = _mk_temp("p7sniff_")
+        tmpdir = _mk_temp("p7sniff_", archive)
         locked = None
         for ext in ("zip", "7z", "rar"):
             tmp = os.path.join(tmpdir, os.path.basename(archive) + "." + ext)
