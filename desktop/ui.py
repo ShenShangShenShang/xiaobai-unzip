@@ -3,11 +3,15 @@ ui.py — 小白解压
 界面：解压（浏览/选择性解压/密码轮询） / 压缩（三档/分卷/线程 n-1） / 密码本
 """
 import os
-import re
+import math
+import shutil
 import sys
 import threading
 import queue
 import time
+import hashlib
+import tempfile
+import subprocess
 
 # Linux/X11 下 Tk 是多线程客户端，不先声明就会在 xcb 里断言失败直接 abort
 if sys.platform.startswith("linux"):
@@ -25,25 +29,53 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 # 拖放优先用 tkinterdnd2：它把拖放事件交给 Tk 自己的事件循环，
 # 全程在主线程，不会出现「非主线程碰 Tk 直接 __fastfail」的闪退。
 try:
-    from tkinterdnd2 import TkinterDnD, DND_FILES
+    from tkinterdnd2 import TkinterDnD, DND_FILES, COPY, REFUSE_DROP
     HAS_DND = True
 except Exception:
     TkinterDnD = None
     DND_FILES = None
+    COPY = "copy"
+    REFUSE_DROP = "refuse_drop"
     HAS_DND = False
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from core import (SevenZip, PasswordBook, LEVELS, VOLUMES, OK, ERR_PASSWORD,
+
+# 托盘图标：点叉不退出，缩到右下角，右键菜单里才真正退出
+try:
+    import pystray
+    from PIL import Image as PILImage
+    HAS_TRAY = True
+except Exception:
+    pystray = None
+    PILImage = None
+    HAS_TRAY = False
+from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, Entry,
                   find_archives_in, out_dir_for, delete_with_volumes,
+                  scan_password_hints, first_volume, split_volume,
                   DirProgress, locate_entry)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
+# 进阶版才带壁纸包解析（Wallpaper Engine 的 scene.pkg）；精简版不导入
+wepkg = None
+if os.environ.get("XBYJ_EDITION", "full") != "lite":
+    try:
+        import wepkg
+    except Exception:
+        wepkg = None
+
+
+def _snap_files(root):
+    """目录下现有文件集合。只 walk、不做文件头嗅探，比逐个判定快得多。"""
+    s = set()
+    for r, _d, fs in os.walk(root):
+        for f in fs:
+            s.add(os.path.join(r, f))
+    return s
+
 APP_TITLE = "小白解压"
 BG = "#ffffff"
-FG = "#1b1b1b"
+# 白字压在这个橙色上是 4.87:1，过无障碍 AA（原来的 #C97B12 只有 3.32:1）
 ACCENT = "#C97B12"
-CARD = "#f5f6f7"
-BORDER = "#dcdcdc"
 
 
 # Win10/11 有 Microsoft YaHei UI，Win7 只有 Microsoft YaHei；
@@ -76,6 +108,14 @@ class Bar(tk.Canvas):
         self._val = 0.0
         self._trough = "#e3e3e3"
         self._fill = "#0f6cbd"
+        self.bind("<Configure>", self._on_resize)
+        self._redraw()
+
+    def _on_resize(self, e):
+        """跟着窗口拉宽，别永远卡在 520 像素。"""
+        if int(e.width) == self._bw or e.width < 20:
+            return
+        self._bw = int(e.width)
         self._redraw()
 
     def _rrect(self, x1, y1, x2, y2, **kw):
@@ -108,13 +148,216 @@ class Bar(tk.Canvas):
 
 
 def _palette(dark: bool) -> dict:
+    # 一个颜色只代表一件事：accent 就是「主操作 / 当前选中」，不再蓝橙混用。
+    # fill 专用于「实心块 + 白字」的场合，明暗两套都用深橙，保证白字 4.87:1。
     if dark:
         return {"bg": "#1c1c20", "fg": "#e9e9ea", "sub": "#9aa0a6", "card": "#2a2b30",
                 "border": "#3b3c42", "log": "#232327", "log_fg": "#c9c9cc",
-                "trough": "#3b3c42", "accent": "#4da3ff"}
+                "trough": "#3b3c42", "accent": "#4da3ff", "accent_hover": "#6FB6FF", "accent_soft": "#233A52"}
     return {"bg": "#ffffff", "fg": "#1b1b1b", "sub": "#7a7a7a", "card": "#f5f6f7",
             "border": "#dcdcdc", "log": "#fbfbfb", "log_fg": "#4a4a4a",
-            "trough": "#e3e3e3", "accent": "#0f6cbd"}
+            "trough": "#e3e3e3", "accent": "#0f6cbd", "accent_hover": "#0B5A9E", "accent_soft": "#E7F0FA"}
+
+
+try:
+    from PIL import Image as _PILImage, ImageDraw as _PILDraw, ImageTk as _PILTk
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
+
+
+class DepthBar(tk.Canvas):
+    """嵌套层数指示：一格代表一层。已解完的层填满，当前层同样亮，没发现的层留空。
+    层数只有几次变化，所以每次变化重画一张 PIL 图，开销可以忽略。"""
+
+    def __init__(self, master, width=380, height=14, bg=BG,
+                 trough="#e3e3e3", fill="#0f6cbd"):
+        super().__init__(master, width=width, height=height,
+                         highlightthickness=0, bd=0, bg=bg)
+        self._dw, self._dh = width, height
+        self._trough, self._fill = trough, fill
+        self._cur, self._total = 0, 1
+        self._img = None
+        self.bind("<Configure>", self._on_cfg)
+        self._redraw()
+
+    def _on_cfg(self, e):
+        if e.width > 20 and int(e.width) != self._dw:
+            self._dw = int(e.width)
+            self._redraw()
+
+    def set_depth(self, cur, total):
+        cur, total = max(0, int(cur)), max(1, int(total))
+        if (cur, total) == (self._cur, self._total):
+            return
+        self._cur, self._total = cur, total
+        self._redraw()
+
+    def _redraw(self):
+        self.delete("all")
+        w, h, n = max(self._dw, 20), self._dh, max(1, min(self._total, 12))
+        gap = 4
+        seg = (w - (n - 1) * gap) / n
+        if seg < 4:
+            gap, seg = 2, max(2.0, (w - (n - 1) * 2) / n)
+        try:
+            bgc = self.cget("bg")
+        except Exception:
+            bgc = BG
+        if _HAS_PIL:
+            ss = 4
+            im = _PILImage.new("RGB", (w * ss, h * ss), bgc)
+            d = _PILDraw.Draw(im)
+            r = max(1, min(int(seg * ss / 2), int(h * ss / 2)))
+            for i in range(n):
+                x0 = int(i * (seg + gap) * ss)
+                x1 = int((i * (seg + gap) + seg) * ss)
+                color = self._fill if i < self._cur else self._trough
+                d.rounded_rectangle([x0, 0, max(x0 + 2, x1 - 1), h * ss - 1],
+                                    radius=r, fill=color)
+            im = im.resize((w, h), _PILImage.LANCZOS)
+            self._img = _PILTk.PhotoImage(im)
+            self.create_image(0, 0, anchor="nw", image=self._img)
+        else:
+            for i in range(n):
+                x0 = i * (seg + gap)
+                color = self._fill if i < self._cur else self._trough
+                self.create_rectangle(x0, 0, x0 + seg, h, fill=color, outline="")
+
+
+class RoundButton(tk.Canvas):
+    """Tk 没有圆角按钮。这里照 CustomTkinter（TomSchimansky/CustomTkinter）的做法：
+    先用 PIL 在 4 倍尺寸上画圆角矩形，再 LANCZOS 缩回原尺寸，得到抗锯齿的圆角。
+    用 Canvas 多边形硬拼出来的拐角是斜线，一眼就能看出是「切」出来的。"""
+
+    _cache = {}
+
+    def __init__(self, parent, text, command, *, bg, fg, fill=None, border=None,
+                 hover=None, font=None, radius=8, width=90, height=38):
+        super().__init__(parent, highlightthickness=0, bd=0, bg=bg,
+                         width=width, height=height, cursor="hand2")
+        self._text = text
+        self._command = command
+        self._bg = bg
+        self._fg = fg
+        self._fill = fill
+        self._border = border
+        self._hover = hover
+        self._font = font
+        self._radius = radius
+        self._inside = False
+        self._pressed = False
+        self._enabled = True
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Enter>", lambda e: self._hover_on(True))
+        self.bind("<Leave>", lambda e: self._hover_on(False))
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self._draw()
+
+    # Canvas 没有 state / text 选项，拦下来自己处理，好让 busy() 和切主题照常生效
+    def configure(self, cnf=None, **kw):
+        redraw = False
+        if "state" in kw:
+            self._enabled = kw.pop("state") != "disabled"
+            redraw = True
+        if "text" in kw:
+            self._text = kw.pop("text")
+            redraw = True
+        if redraw:
+            self._draw()
+        return super().configure(cnf, **kw)
+
+    config = configure
+
+    def restyle(self, **kw):
+        for k, v in kw.items():
+            setattr(self, "_" + k, v)
+        self._draw()
+
+    def _hover_on(self, on):
+        if not self._enabled:
+            return
+        self._inside = on
+        self._draw()
+
+    def _on_press(self, _e):
+        if not self._enabled:
+            return
+        self._inside = True
+        self._pressed = True          # 按下内缩，手指有反馈
+        self._draw()
+
+    def _on_release(self, e):
+        self._pressed = False
+        if not self._enabled:
+            self._draw()
+            return
+        inside = 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height()
+        self._inside = inside
+        self._draw()
+        if inside and callable(self._command):
+            self._command()
+
+    def _size(self):
+        w, h = self.winfo_width(), self.winfo_height()
+        if w <= 1:
+            w = int(self.cget("width"))
+        if h <= 1:
+            h = int(self.cget("height"))
+        return w, h
+
+    def _rounded(self, x1, y1, x2, y2, r, **kw):
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+               x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+               x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+        return self.create_polygon(pts, smooth=True, **kw)
+
+    def _make_image(self, w, h, color, outline, inset=0):
+        """生成抗锯齿圆角贴图，按尺寸+配色缓存，避免每次重绘都算一遍。"""
+        if not _HAS_PIL:
+            return None
+        key = (w, h, color, outline, self._radius, self._bg, inset)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        ss = 4                                   # 4 倍超采样
+        im = _PILImage.new("RGB", (w * ss, h * ss), self._bg)
+        d = _PILDraw.Draw(im)
+        d.rounded_rectangle([inset * ss, inset * ss, w * ss - 1 - inset * ss,
+                             h * ss - 1 - inset * ss],
+                            radius=max(1, int((self._radius - inset) * ss)),
+                            fill=color, outline=outline, width=ss)
+        im = im.resize((w, h), _PILImage.LANCZOS)
+        photo = _PILTk.PhotoImage(im)
+        if len(self._cache) > 160:
+            self._cache.clear()
+        self._cache[key] = photo
+        return photo
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self._size()
+        w, h = max(int(w), 8), max(int(h), 8)
+        if self._enabled:
+            color = self._fill or self._bg
+            text = self._fg
+            if self._inside and self._hover:
+                color = self._hover
+            outline = self._border or color
+        else:
+            color = self._fill or self._bg
+            text = "#8b8b8b"
+            outline = self._border or color
+        inset = 2 if (self._pressed and self._enabled) else 0
+        img = self._make_image(w, h, color, outline, inset)
+        if img is not None:
+            self._imgref = img
+            self.create_image(w / 2, h / 2, image=img)
+        else:
+            self._rounded(1, 1, w - 1, h - 1, self._radius,
+                          fill=color, outline=outline, width=1)
+        self.create_text(w / 2, h / 2 + 1, text=self._text, fill=text, font=self._font)
 
 
 class App:
@@ -127,6 +370,7 @@ class App:
             self.base_dir = os.path.dirname(os.path.abspath(__file__))
         self.book = PasswordBook(os.path.join(self.base_dir, "passwords.json"))
         self.dark = self._load_dark()
+        self.close_to_tray = bool(self._setting("close_to_tray", True))
         self.P = _palette(self.dark)
         self.last_dropped = []
 
@@ -147,9 +391,15 @@ class App:
         self.batch = []
 
         self.msg_q = queue.Queue()
+        # 托盘 / 常驻后台
+        self._tray = None
+        self._busy = False
+        self._tray_title = "小白解压"
+        self._quit_flag = False
         self._build_style()
         self._build_ui()
         self._bind_drop()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._poll()
 
         # 支持把文件拖到 exe 图标上（可以一次拖多个）
@@ -197,12 +447,13 @@ class App:
         st.configure(".", font=(UI_FONT, 10))
         st.configure("TButton", padding=(14, 6), font=(UI_FONT, 10))
         st.configure("TNotebook.Tab", padding=(18, 9), font=(UI_FONT, 10))
-        st.configure("Treeview", rowheight=28, font=(UI_FONT, 9))
+        st.configure("Treeview", rowheight=28, font=(UI_FONT, 9), indent=26)
         st.configure("Treeview.Heading", font=(UI_FONT, 9, "bold"))
         st.configure("TCombobox", padding=4)
+        st.configure("TEntry", padding=(6, 4))
         st.configure("Muted.TLabel", foreground=self.P["sub"])
-        st.configure("Big.TButton", padding=(20, 16), font=(UI_FONT, 14, "bold"))
-        st.configure("BigAccent.TButton", padding=(20, 16), font=(UI_FONT, 14, "bold"))
+        st.configure("Big.TButton", padding=(20, 14), font=(UI_FONT, 13, "bold"))
+        st.configure("BigAccent.TButton", padding=(20, 14), font=(UI_FONT, 13, "bold"))
         try:
             st.map("BigAccent.TButton",
                    background=[("!disabled", "#0f6cbd" if not self.dark else "#2f7fd1")],
@@ -213,6 +464,52 @@ class App:
             pass
 
     # ------------------------------------------------ 界面
+    def _text_w(self, text, font_size=9):
+        """按字数估个够用的宽度，省得中文被裁。"""
+        n = 0.0
+        for ch in str(text):
+            n += 1.0 if ord(ch) > 127 else 0.55
+        return max(56, int(n * font_size * 1.4) + 28)
+
+    def _rb(self, parent, text, command, kind="secondary", *,
+            height=32, font_size=9, bg=None, width=None, radius=8, bold=False):
+        """统一规格的圆角按钮。primary = 蓝色主操作，secondary = 灰底次操作。"""
+        bg = bg or self.P["bg"]
+        w = width or self._text_w(text, font_size)
+        font = (UI_FONT, font_size, "bold") if bold else (UI_FONT, font_size)
+        if kind == "primary":
+            kw = dict(fill=self.P["accent"], fg="#ffffff", hover=self.P["accent_hover"])
+        elif kind == "ghost":
+            kw = dict(fill=bg, fg=self.P["sub"], border=bg, hover=self.P["card"])
+        else:
+            kw = dict(fill=self.P["card"], fg=self.P["fg"],
+                      border=self.P["border"], hover=self.P["border"])
+        return RoundButton(parent, text, command, bg=bg, font=font,
+                           radius=radius, width=w, height=height, **kw)
+
+    def _row(self, parent, label, width=6, pady=(0, 5)):
+        """左列一行：「标签 + 右侧控件」，两页共用，省得一处处抄。"""
+        fr = ttk.Frame(parent)
+        fr.pack(fill="x", pady=pady)
+        if label:
+            ttk.Label(fr, text=label, width=width, anchor="w",
+                      foreground=self.P["sub"]).pack(side="left")
+        return fr
+
+    def _bar_row(self, parent, label, cls, height, width=26, pady=(6, 0)):
+        """进度行：标签 + 进度条 + 右侧数值。cls 是 Bar 或 DepthBar。"""
+        fr = ttk.Frame(parent)
+        fr.pack(fill="x", pady=pady)
+        ttk.Label(fr, text=label, width=10, anchor="w").pack(side="left")
+        kw = {} if cls is Bar else {"trough": self.P["trough"], "fill": self.P["accent"]}
+        bar = cls(fr, 380, height, bg=self.P["bg"], **kw)
+        bar.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        if cls is Bar:
+            self._paint_bar(bar)
+        lbl = ttk.Label(fr, text="", foreground=self.P["sub"], width=width)
+        lbl.pack(side="left")
+        return bar, lbl
+
     def _build_ui(self):
         self.root.title(APP_TITLE)
         self.root.geometry("1120x880")
@@ -222,23 +519,46 @@ class App:
         # 顶部条
         top = ttk.Frame(self.root, padding=(18, 16, 18, 8))
         top.pack(fill="x")
-        ttk.Label(top, text="小白解压", font=(UI_FONT, 22, "bold")).pack(side="left")
-        ttk.Label(top, text="  压缩包工具 · 拖进来就能解", font=(UI_FONT, 10),
-                  foreground=self.P["sub"]).pack(side="left", pady=(9, 0))
-        ttk.Button(top, text="关于", command=self.show_about).pack(side="right")
-        ttk.Button(top, text="密码本", command=self.open_pwd_book).pack(side="right", padx=8)
-        self.theme_btn = ttk.Button(top, text=("浅色模式" if self.dark else "暗色模式"),
-                                    command=self.toggle_theme)
-        self.theme_btn.pack(side="right")
+        ttk.Label(top, text="小白解压", font=(UI_FONT, 20, "bold")).pack(side="left")
+        ttk.Label(top, text="解压缩工具（有解不开、但你确定是压缩包的文件，欢迎在「关于」里联系我）",
+                  font=(UI_FONT, 9),
+                  foreground=self.P["sub"]).pack(side="left", pady=(11, 0), padx=(16, 0))
+        # 右上四个按钮放进一个容器，间距统一，不再各写各的 padx
+        tb = ttk.Frame(top)
+        tb.pack(side="right")
+        self.theme_btn = self._rb(tb, ("浅色模式" if self.dark else "暗色模式"),
+                                  self.toggle_theme, height=30)
+        self.theme_btn.pack(side="left")
+        for txt, cmd in (("密码本", self.open_pwd_book), ("设置", self.open_settings),
+                         ("关于", self.show_about)):
+            self._rb(tb, txt, cmd, height=30).pack(side="left", padx=(6, 0))
 
         self.main = ttk.Frame(self.root, padding=(18, 4, 18, 0))
         self.main.pack(fill="both", expand=True)
-        self.tab_unzip = ttk.Frame(self.main, padding=8)
-        self.tab_unzip.pack(fill="both", expand=True)
-        self._build_unzip()
 
-        # 底部三个大按钮
-        self._build_actions()
+        # 页签：解压 / 压缩。点一下就在主窗口里翻页，不再另开窗口
+        self.switch_bar = ttk.Frame(self.main)
+        self.switch_bar.pack(fill="x", pady=(2, 10))
+        self.page_btns = {}
+        for key, label in (("unzip", "解压"), ("zip", "压缩")):
+            b = RoundButton(self.switch_bar, label,
+                            lambda k=key: self.switch_page(k),
+                            bg=self.P["bg"], fg=self.P["fg"],
+                            border=self.P["border"], hover=self.P["border"],
+                            font=(UI_FONT, 10, "bold"),
+                            radius=8, width=84, height=36)
+            b.pack(side="left", padx=(0, 6))
+            self.page_btns[key] = b
+
+        self.page_unzip = ttk.Frame(self.main, padding=8)
+        self.page_zip = ttk.Frame(self.main, padding=8)
+        self.tab_unzip = self.page_unzip          # 兼容旧引用
+        self._zip_built = False
+        self._page = None
+        self._build_unzip(self.page_unzip)
+
+        # 页面切换要在按钮建好之后
+        self.switch_page("unzip")
 
         # 日志
         logf = ttk.Frame(self.root, padding=(18, 2, 18, 12))
@@ -254,166 +574,279 @@ class App:
         self.root.after(10, self._sync_titlebar)
         self.root.after(400, self._sync_titlebar)
 
-    def _build_actions(self):
-        bar = ttk.Frame(self.root, padding=(18, 10, 18, 2))
-        bar.pack(fill="x")
-        for i in range(3):
-            bar.columnconfigure(i, weight=1, uniform="act")
-        # 用 tk.Button 而不是 ttk：Sun Valley 主题里自建的 ttk 样式画不出按钮底，
-        # 大号按钮会变成一行悬空的字。
-        self.btn_all = tk.Button(bar, text="全  解", font=(UI_FONT, 15, "bold"),
-                                 bg=self.P["accent"], fg="#ffffff",
-                                 activebackground=self.P["accent"], activeforeground="#ffffff",
-                                 bd=0, relief="flat", cursor="hand2", pady=14,
-                                 command=lambda: self.do_extract(all_items=True))
-        self.btn_all.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        self.btn_part = tk.Button(bar, text="解压选中", font=(UI_FONT, 15, "bold"),
-                                  bg=self.P["card"], fg=self.P["fg"],
-                                  activebackground=self.P["border"], activeforeground=self.P["fg"],
-                                  bd=0, relief="flat", cursor="hand2", pady=14,
-                                  highlightthickness=1, highlightbackground=self.P["border"],
-                                  command=self.do_extract)
-        self.btn_part.grid(row=0, column=1, sticky="ew", padx=6)
-        self.btn_compress = tk.Button(bar, text="压  缩", font=(UI_FONT, 15, "bold"),
-                                      bg=self.P["card"], fg=self.P["fg"],
-                                      activebackground=self.P["border"], activeforeground=self.P["fg"],
-                                      bd=0, relief="flat", cursor="hand2", pady=14,
-                                      highlightthickness=1, highlightbackground=self.P["border"],
-                                      command=self.open_compress)
-        self.btn_compress.grid(row=0, column=2, sticky="ew", padx=(6, 0))
+    def switch_page(self, name):
+        """在主窗口里翻页：解压 / 压缩。第一次进压缩页时才建它的控件。"""
+        if name not in ("unzip", "zip"):
+            return
+        if name == "zip" and not getattr(self, "_zip_built", False):
+            self._build_zip(self.page_zip)
+            self._zip_built = True
+        for w in (self.page_unzip, self.page_zip):
+            try:
+                w.pack_forget()
+            except Exception:
+                pass
+        (self.page_unzip if name == "unzip" else self.page_zip).pack(
+            fill="both", expand=True)
+        self._page = name
+        for k, b in self.page_btns.items():
+            if k == name:
+                # 选中的页签只用浅色底 + 蓝字，把满强度蓝色留给主操作按钮
+                b.restyle(fill=self.P["accent_soft"], fg=self.P["accent"],
+                          border=None, hover=self.P["accent_soft"])
+            else:
+                b.restyle(fill=None, fg=self.P["sub"],
+                          border=self.P["border"], hover=self.P["card"])
 
     # ---------- 解压页
     def _build_unzip(self, parent=None):
         f = parent or self.tab_unzip
 
-        bar = ttk.Frame(f)
-        bar.pack(fill="x", pady=(0, 8))
-        ttk.Button(bar, text="选择压缩包", style="Accent.TButton", command=self.pick_archive).pack(side="left")
-        self.arc_lbl = ttk.Label(bar, text="未选择（也可以直接把文件拖进来）", foreground=self.P["sub"])
-        self.arc_lbl.pack(side="left", padx=12)
+        # 主体：左列操作（选择压缩包顶在最上），右列包内内容。两者顶边齐平
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, minsize=296, weight=0)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
 
-        self.status_lbl = ttk.Label(f, text="", foreground=ACCENT, font=(UI_FONT, 10, "bold"))
-        self.status_lbl.pack(fill="x", pady=(0, 6))
+        side = ttk.Frame(body)
+        side.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
 
-        mid = ttk.Frame(f)
+        # 左列第一个大按钮，跟右边文件栏同高起步
+        self.btn_pick = self._rb(side, "选择压缩包", self.pick_archive, "primary",
+                                 height=44, width=296, font_size=13, bold=True)
+        self.btn_pick.pack(fill="x")
+        self.arc_lbl = ttk.Label(side, text="未选择", foreground=self.P["sub"],
+                                 wraplength=290, justify="left")
+        self.arc_lbl.pack(fill="x", pady=(7, 0))
+
+        ttk.Separator(side, orient="horizontal").pack(fill="x", pady=10)
+
+        ttk.Label(side, text="解压到", foreground=self.P["sub"]).pack(anchor="w", pady=(0, 5))
+        row = ttk.Frame(side)
+        row.pack(fill="x")
+        self.out_var = tk.StringVar(value="")
+        ttk.Entry(row, textvariable=self.out_var).pack(side="left", fill="x", expand=True)
+        self._rb(row, "浏览", self.pick_outdir, height=30, width=62).pack(side="left", padx=(6, 0))
+
+        ttk.Separator(side, orient="horizontal").pack(fill="x", pady=10)
+
+        self.verify_unzip_var = tk.BooleanVar(value=False)
+        self.del_after_unzip_var = tk.BooleanVar(value=False)
+        self.chk_verify_unzip = ttk.Checkbutton(
+            side, text="解压后校验", variable=self.verify_unzip_var)
+        self.chk_verify_unzip.pack(anchor="w")
+        self.chk_del_unzip = ttk.Checkbutton(
+            side, text="校验通过后删除原压缩包",
+            variable=self.del_after_unzip_var,
+            command=self._on_del_unzip_toggle)
+        self.chk_del_unzip.pack(anchor="w", pady=(6, 0))
+
+        ttk.Label(side, text="双击勾选 · 可拖到桌面或文件夹",
+                  foreground=self.P["sub"]).pack(anchor="w", pady=(12, 0))
+
+        # 两枚按钮沉到左列底部
+        acts = ttk.Frame(side)
+        acts.pack(side="bottom", fill="x")
+        self.btn_all = self._rb(acts, "全部解压",
+                                lambda: self.do_extract(all_items=True),
+                                "primary", height=48, width=296,
+                                font_size=13, bold=True)
+        self.btn_all.pack(fill="x")
+        self.btn_part = self._rb(acts, "解压选中", self.do_extract,
+                                 height=40, width=296, font_size=12, bold=True)
+        self.btn_part.pack(fill="x", pady=(9, 0))
+
+        # 右列：列表顶边与左列按钮齐平，状态行压到列表下方
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        self.status_lbl = ttk.Label(right, text="", foreground=self.P["sub"],
+                                    font=(UI_FONT, 10, "bold"))
+        self.status_lbl.pack(side="bottom", fill="x", pady=(6, 0))
+
+        mid = ttk.Frame(right)
         mid.pack(fill="both", expand=True)
 
         cols = ("size",)
         self.tree = ttk.Treeview(mid, columns=cols, show="tree headings", selectmode="browse")
-        self.tree.heading("#0", text="包内内容")
-        self.tree.heading("size", text="大小")
-        self.tree.column("#0", width=620, anchor="w")
+        self.tree.heading("#0", text="包内内容", anchor="w")
+        self.tree.heading("size", text="大小", anchor="e")
+        self.tree.column("#0", width=560, anchor="w")
         self.tree.column("size", width=110, anchor="e")
         self.tree.pack(side="left", fill="both", expand=True)
+        # 空列表时的引导文案，有内容自动隐藏
+        self.empty_lbl = ttk.Label(mid, text="把压缩包拖进来，或点「选择压缩包」",
+                                   foreground=self.P["sub"], font=(UI_FONT, 11))
+        self._sync_empty_hint(True)
 
         sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
         sb.pack(side="left", fill="y")
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Double-1>", self._toggle_check)
+        # 把条目直接拖到桌面/资源管理器 = 只解压这一个
+        self._internal_drag = set()
+        self._drag_busy = False
+        if HAS_DND:
+            try:
+                self.tree.drag_source_register(1, DND_FILES)
+                self.tree.dnd_bind("<<DragInitCmd>>", self._on_drag_out)
+            except Exception as e:
+                self.log(f"拖出功能不可用：{e}")
 
-        hint = ttk.Label(f, text="双击条目可勾选 / 取消；勾一个文件夹，就只解那个文件夹",
-                         foreground=self.P["sub"])
-        hint.pack(fill="x", pady=(6, 0))
-
-        bot = ttk.Frame(f)
-        bot.pack(fill="x", pady=(10, 0))
-        ttk.Label(bot, text="解压到：").pack(side="left")
-        self.out_var = tk.StringVar(value="")
-        e = ttk.Entry(bot, textvariable=self.out_var, width=58)
-        e.pack(side="left", padx=6)
-        ttk.Button(bot, text="浏览", command=self.pick_outdir).pack(side="left")
-        # 页内不再显示解压按钮，动作统一走底部三个大按钮
-
-        # 两条进度：上面是总进度，下面是当前文件进度
-        pf = ttk.Frame(f)
-        pf.pack(fill="x", pady=(8, 0))
-        ttk.Label(pf, text="总进度", width=8).pack(side="left")
-        self.total_bar = Bar(pf, 380, 16, bg=self.P["bg"])
-        self.total_bar.pack(side="left", padx=(0, 10))
-        self._paint_bar(self.total_bar)
-        self.total_lbl = ttk.Label(pf, text="", foreground=self.P["sub"], width=26)
-        self.total_lbl.pack(side="left")
-
-        pf2 = ttk.Frame(f)
-        pf2.pack(fill="x", pady=(4, 0))
-        ttk.Label(pf2, text="当前文件", width=8).pack(side="left")
-        self.cur_bar = Bar(pf2, 380, 16, bg=self.P["bg"])
-        self.cur_bar.pack(side="left", padx=(0, 10))
-        self._paint_bar(self.cur_bar)
-        self.cur_lbl = ttk.Label(pf2, text="", foreground=self.P["sub"], width=26)
-        self.cur_lbl.pack(side="left")
+        # 底部通栏进度：当前压缩包 → 嵌套层数 → 总进度
+        pz = ttk.Frame(f)
+        pz.pack(fill="x", pady=(10, 0))
+        ttk.Separator(pz, orient="horizontal").pack(fill="x", pady=(0, 8))
+        self.cur_bar, self.cur_lbl = self._bar_row(pz, "当前压缩包", Bar, 16, pady=(0, 0))
+        self.depth_bar, self.depth_lbl = self._bar_row(pz, "嵌套层数", DepthBar, 14)
+        self.depth_lbl.configure(text="—")
+        self.total_bar, self.total_lbl = self._bar_row(pz, "总进度", Bar, 16)
 
     # ---------- 压缩页
     def _build_zip(self, parent=None):
         f = parent if parent is not None else ttk.Frame(self.root)
 
-        bar = ttk.Frame(f)
-        bar.pack(fill="x", pady=(0, 8))
-        ttk.Button(bar, text="添加文件", command=lambda: self.add_src(False)).pack(side="left")
-        ttk.Button(bar, text="添加文件夹", command=lambda: self.add_src(True)).pack(side="left", padx=6)
-        ttk.Button(bar, text="移除选中", command=self.rm_src).pack(side="left")
-        ttk.Button(bar, text="清空", command=self.clear_src).pack(side="left", padx=6)
+        # 与解压页同构：左列操作与参数，右列待压缩列表，两者顶边齐平
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, minsize=296, weight=0)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
 
-        box = ttk.Frame(f)
-        box.pack(fill="x", pady=(0, 10))
+        side = ttk.Frame(body)
+        side.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+
+        self.btn_add = self._rb(side, "添加文件", lambda: self.add_src(False),
+                                "primary", height=44, width=296, font_size=13, bold=True)
+        self.btn_add.pack(fill="x")
+        self.src_hint = ttk.Label(side, text="未添加文件", foreground=self.P["sub"],
+                                  wraplength=290, justify="left")
+        self.src_hint.pack(fill="x", pady=(7, 0))
+
+        ttk.Separator(side, orient="horizontal").pack(fill="x", pady=9)
+
+        self.fmt_var = tk.StringVar(value="7z")
+        self.level_var = tk.StringVar(value="快速压缩")
+        for text, val, vals in (("格式", self.fmt_var, ["7z", "zip"]),
+                                ("档位", self.level_var, list(LEVELS.keys()))):
+            ttk.Combobox(self._row(side, text), textvariable=val, values=vals,
+                         state="readonly").pack(side="left", fill="x", expand=True)
+
+        # 分卷：先选「按大小」还是「按数量」，下面那行跟着换
+        self.vol_mode_var = tk.StringVar(value="不分卷")
+        self.vol_var = tk.StringVar(value="100")
+        self.vol_unit_var = tk.StringVar(value="MB")
+        self.vol_n_var = tk.StringVar(value="4")
+        self.vol_row = self._row(side, "分卷")
+        self.vol_mode = ttk.Combobox(self.vol_row, textvariable=self.vol_mode_var,
+                                     values=["不分卷", "按大小", "按数量"],
+                                     width=8, state="readonly")
+        self.vol_mode.pack(side="left", fill="x", expand=True)
+        self.vol_mode.bind("<<ComboboxSelected>>", lambda e: self._on_vol_mode())
+
+        # 按大小：自己填数字 + 选单位（KB / MB / GB）
+        self.vol_size_row = self._row(side, "大小", pady=(0, 0))
+        self.vol_size_row.pack_forget()
+        self.vol_combo = ttk.Combobox(
+            self.vol_size_row, textvariable=self.vol_var, width=7, justify="center",
+            values=["10", "50", "100", "500", "1", "4", "10"])
+        self.vol_combo.pack(side="left")
+        ttk.Combobox(self.vol_size_row, textvariable=self.vol_unit_var, width=4,
+                     justify="center", state="readonly",
+                     values=["KB", "MB", "GB"]).pack(side="left", padx=(6, 0))
+
+        # 按数量：填几份，按原始总大小均分
+        self.vol_cnt_row = self._row(side, "", pady=(0, 0))
+        self.vol_cnt_row.pack_forget()
+        ttk.Spinbox(self.vol_cnt_row, from_=2, to=99, width=5, justify="center",
+                    textvariable=self.vol_n_var).pack(side="left")
+        ttk.Label(self.vol_cnt_row, text="份（按原始总大小均分）",
+                  foreground=self.P["sub"]).pack(side="left", padx=(8, 0))
+
+        ttk.Separator(side, orient="horizontal").pack(fill="x", pady=9)
+
+        self.zip_pwd = tk.StringVar(value="")
+        rp = self._row(side, "密码")
+        ttk.Entry(rp, textvariable=self.zip_pwd, show="*").pack(side="left", fill="x", expand=True)
+        # 密码本里的密码放在密码框右边的下拉里，选一条就填进左边
+        self.pwd_pick = ttk.Combobox(rp, width=11, state="readonly", values=[])
+        self.pwd_pick.pack(side="left", padx=(6, 0))
+        self.pwd_pick.bind("<<ComboboxSelected>>", self._on_pick_pwd)
+        self.pwd_pick.configure(postcommand=self._refresh_pwd_pick)
+        self._refresh_pwd_pick()
+
+        self.out_file = tk.StringVar(value="")
+        ro = self._row(side, "输出")
+        ttk.Entry(ro, textvariable=self.out_file).pack(side="left", fill="x", expand=True)
+        self._rb(ro, "另存为", self.pick_out_file, height=26, width=64).pack(side="left", padx=(6, 0))
+
+        # 嵌套层数：自己填，1 = 普通压缩，大于 1 就把压好的包再套几层
+        rl = self._row(side, "嵌套")
+        self.layers_var = tk.StringVar(value="1")
+        ttk.Spinbox(rl, from_=1, to=self.MAX_DEPTH, width=4, justify="center",
+                    textvariable=self.layers_var).pack(side="left")
+        ttk.Label(rl, text=f"层（最多 {self.MAX_DEPTH} 层）",
+                  foreground=self.P["sub"]).pack(side="left", padx=(8, 0))
+
+        ttk.Separator(side, orient="horizontal").pack(fill="x", pady=9)
+
+        self.verify_zip_var = tk.BooleanVar(value=False)
+        self.del_after_zip_var = tk.BooleanVar(value=False)
+        self.mk_sum_var = tk.BooleanVar(value=False)
+        self.chk_verify_zip = ttk.Checkbutton(side, text="压缩后校验",
+                                             variable=self.verify_zip_var)
+        self.chk_verify_zip.pack(anchor="w")
+        self.chk_del_zip = ttk.Checkbutton(side, text="校验通过后删除源文件",
+                                           variable=self.del_after_zip_var,
+                                           command=self._on_del_zip_toggle)
+        self.chk_del_zip.pack(anchor="w", pady=(5, 0))
+        ttk.Checkbutton(side, text="生成校验文件（.sha256 + 拖我校验.bat）",
+                        variable=self.mk_sum_var).pack(anchor="w", pady=(5, 0))
+
+        # 「开始压缩」沉到左列底部
+        acts = ttk.Frame(side)
+        acts.pack(side="bottom", fill="x", pady=(10, 0))
+        self.btn_zip = self._rb(acts, "开始压缩", self.do_compress, "primary",
+                                height=48, width=296, font_size=13, bold=True)
+        self.btn_zip.pack(fill="x")
+
+        # 右列：待压缩列表
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        box = ttk.Frame(right)
+        box.pack(fill="both", expand=True)
         self.src_list = tk.Listbox(box, height=6, relief="flat", bg=self.P["card"],
-                                   fg=self.P["fg"], selectmode="extended", font=(UI_FONT, 9))
-        self.src_list.pack(side="left", fill="x", expand=True)
+                                   fg=self.P["fg"], selectmode="extended", font=(UI_FONT, 9),
+                                   highlightthickness=1,
+                                   highlightbackground=self.P["border"],
+                                   highlightcolor=self.P["border"])
+        self.src_list.pack(side="left", fill="both", expand=True)
         sb = ttk.Scrollbar(box, orient="vertical", command=self.src_list.yview)
         sb.pack(side="left", fill="y")
         self.src_list.configure(yscrollcommand=sb.set)
 
-        g = ttk.Frame(f)
-        g.pack(fill="x", pady=(0, 8))
-
-        ttk.Label(g, text="格式").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        self.fmt_var = tk.StringVar(value="7z")
-        ttk.Combobox(g, textvariable=self.fmt_var, values=["7z", "zip"], width=8,
-                     state="readonly").grid(row=0, column=1, sticky="w", padx=(0, 20))
-
-        ttk.Label(g, text="压缩档位").grid(row=0, column=2, sticky="w", padx=(0, 6))
-        self.level_var = tk.StringVar(value="快速压缩")
-        ttk.Combobox(g, textvariable=self.level_var, values=list(LEVELS.keys()), width=22,
-                     state="readonly").grid(row=0, column=3, sticky="w", padx=(0, 20))
-
-        ttk.Label(g, text="分卷").grid(row=0, column=4, sticky="w", padx=(0, 6))
-        self.vol_var = tk.StringVar(value="不分卷")
-        self._last_vol = "不分卷"
-        self.vol_combo = ttk.Combobox(
-            g, textvariable=self.vol_var,
-            values=list(VOLUMES.keys()) + ["自定义…"], width=12, state="normal")
-        self.vol_combo.grid(row=0, column=5, sticky="w")
-        self.vol_combo.bind("<<<ComboboxSelected>>", self._on_vol_selected)
-
-        g2 = ttk.Frame(f)
-        g2.pack(fill="x", pady=(0, 8))
-        ttk.Label(g2, text="密码（可选）").pack(side="left")
-        self.zip_pwd = tk.StringVar(value="")
-        ttk.Entry(g2, textvariable=self.zip_pwd, width=24, show="*").pack(side="left", padx=6)
-        self.thread_lbl = ttk.Label(g2, text="", foreground="#7a7a7a")
-        self.thread_lbl.pack(side="right")
+        bar_r = ttk.Frame(right)
+        bar_r.pack(side="bottom", fill="x", pady=(6, 0))
+        self.thread_lbl = ttk.Label(bar_r, text="", foreground=self.P["sub"])
+        self.thread_lbl.pack(side="left")
+        self._rb(bar_r, "清空", self.clear_src, height=28, width=54).pack(side="right")
+        self._rb(bar_r, "移除选中", self.rm_src, height=28, width=86).pack(
+            side="right", padx=(0, 6))
         cpus = os.cpu_count() or 2
         self.threads = max(1, cpus - 1)
-        self.thread_lbl.configure(text=f"压缩线程 {self.threads} / {cpus}")
+        self.thread_lbl.configure(text=f"线程 {self.threads} / {cpus}")
 
-        g3 = ttk.Frame(f)
-        g3.pack(fill="x", pady=(0, 10))
-        ttk.Label(g3, text="输出文件").pack(side="left")
-        self.out_file = tk.StringVar(value="")
-        ttk.Entry(g3, textvariable=self.out_file, width=62).pack(side="left", padx=6)
-        ttk.Button(g3, text="另存为", command=self.pick_out_file).pack(side="left")
-
-        self.btn_zip = ttk.Button(f, text="开始压缩", style="Accent.TButton", command=self.do_compress)
-        self.btn_zip.pack(anchor="e")
-
-        # 压缩只要一条进度：总进度
-        pf = ttk.Frame(f)
-        pf.pack(fill="x", pady=(10, 0))
-        ttk.Label(pf, text="压缩进度", width=8).pack(side="left")
-        self.zip_bar = Bar(pf, 520, 16, bg=self.P["bg"])
-        self.zip_bar.pack(side="left", padx=(0, 10))
+        # 底部通栏：压缩进度
+        pz = ttk.Frame(f)
+        pz.pack(fill="x", pady=(10, 0))
+        ttk.Separator(pz, orient="horizontal").pack(fill="x", pady=(0, 8))
+        pf = ttk.Frame(pz)
+        pf.pack(fill="x")
+        ttk.Label(pf, text="压缩进度", width=10, anchor="w").pack(side="left")
+        self.zip_bar = Bar(pf, 380, 16, bg=self.P["bg"])
+        self.zip_bar.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self._paint_bar(self.zip_bar)
-        self.zip_lbl = ttk.Label(pf, text="", foreground="#7a7a7a")
+        self.zip_lbl = ttk.Label(pf, text="", foreground=self.P["sub"], width=26)
         self.zip_lbl.pack(side="left")
 
     # ---------- 密码本页
@@ -428,7 +861,7 @@ class App:
         ttk.Label(bar, text="备注", width=4).pack(side="left")
         self.new_note = tk.StringVar(value="")
         ttk.Entry(bar, textvariable=self.new_note, width=24).pack(side="left", padx=(0, 10))
-        ttk.Button(bar, text="添加", style="Accent.TButton", command=self.add_pwd).pack(side="left")
+        self._rb(bar, "添加", self.add_pwd, "primary", height=30).pack(side="left")
 
         cols = ("pwd", "note", "hits", "last")
         self.pwd_tree = ttk.Treeview(f, columns=cols, show="headings", selectmode="browse")
@@ -440,8 +873,9 @@ class App:
 
         foot = ttk.Frame(f)
         foot.pack(fill="x", pady=(8, 0))
-        ttk.Button(foot, text="删除选中", command=self.del_pwd).pack(side="left")
-        ttk.Button(foot, text="导入 txt（每行一条）", command=self.import_pwd).pack(side="left", padx=6)
+        self._rb(foot, "删除选中", self.del_pwd, height=30).pack(side="left")
+        self._rb(foot, "导入 txt（每行一条）", self.import_pwd,
+                 height=30).pack(side="left", padx=6)
         ttk.Label(foot, text="双击一行可查看明文；列表里默认打码", foreground="#9a9a9a").pack(side="right")
 
         self.refresh_pwd_tree()
@@ -487,17 +921,175 @@ class App:
             paths = list(self.root.tk.splitlist(raw))
         except Exception:
             paths = [raw.strip("{}")]
-        files = [p.strip("{}") for p in paths if os.path.isfile(p.strip("{}"))]
+        files = [p.strip("{}") for p in paths]
+        files = [p for p in files if os.path.isfile(p) or os.path.isdir(p)]
         if not files:
             return
+        # 从自己窗口里拖出来的（临时解压的产物）不算新拖入，忽略
+        try:
+            drag_root = os.path.abspath(self._drag_temp_root())
+        except Exception:
+            drag_root = ""
+        if drag_root:
+            files = [p for p in files
+                     if not os.path.abspath(p).startswith(drag_root)
+                     and os.path.abspath(p) not in self._internal_drag]
+        if not files:
+            return
+        # 在压缩页拖进来 = 往压缩列表里加东西，而不是当压缩包打开
+        if getattr(self, "_page", "unzip") == "zip":
+            added = 0
+            for p in files:
+                if p not in self.sources:
+                    self.sources.append(p)
+                    added += 1
+            self.last_dropped = list(files)
+            self._refresh_src()
+            self.log(f"压缩列表加了 {added} 项")
+            return
         self.last_dropped = list(files)
+        # 正在压缩/解压时又拖进来东西：另开一个窗口处理，不打断当前任务
+        if self._busy and self._spawn_instance(files):
+            return
         if len(files) == 1:
             self.batch = []
             self.open_archive(files[0])
         else:
             self.add_batch(files)
 
-    # ------------------------------------------------ 消息泵
+    def _spawn_instance(self, files) -> bool:
+        """另起一个本程序进程，把文件交给它。返回是否成功。"""
+        try:
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable] + list(files)
+            else:
+                cmd = [sys.executable, os.path.abspath(sys.argv[0])] + list(files)
+            subprocess.Popen(cmd, close_fds=True)
+        except Exception as e:
+            self.log(f"另开窗口失败：{e}")
+            return False
+        self.log(f"当前正在忙，已另开一个窗口处理这 {len(files)} 个文件")
+        return True
+
+    # ------------------------------------------------ 托盘 / 常驻
+    def _tray_image(self):
+        """托盘小图标：用程序自带的 app.ico（打包后在 _MEIPASS 里）。"""
+        cands = []
+        res = getattr(sys, "_MEIPASS", None)
+        if res:
+            cands.append(os.path.join(res, "assets", "app.ico"))
+        cands.append(os.path.join(self.base_dir, "assets", "app.ico"))
+        cands.append(os.path.join(self.base_dir, "app.ico"))
+        for p in cands:
+            try:
+                if os.path.isfile(p):
+                    img = PILImage.open(p)
+                    img.load()
+                    return img
+            except Exception:
+                continue
+        # 兜底：画一个和主色一致的方块，中间写「解」（不依赖任何外部文件）
+        try:
+            from PIL import ImageDraw, ImageFont
+            img = PILImage.new("RGBA", (64, 64), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            d.rounded_rectangle([2, 2, 62, 62], radius=14, fill=(201, 123, 18, 255))
+            font = None
+            for f in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf"):
+                try:
+                    font = ImageFont.truetype(f, 42)
+                    break
+                except Exception:
+                    continue
+            if font is not None:
+                d.text((32, 32), "解", font=font, fill=(255, 255, 255, 255), anchor="mm")
+            return img
+        except Exception:
+            try:
+                return PILImage.new("RGB", (64, 64), (201, 123, 18))
+            except Exception:
+                return None
+
+    def _ensure_tray(self):
+        """建一次托盘图标，之后一直常驻。返回是否可用。"""
+        if not HAS_TRAY:
+            return False
+        if self._tray is not None:
+            return True
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem("打开主界面", lambda *_: self.root.after(0, self._restore_window),
+                                 default=True),
+                pystray.MenuItem("退出小白解压", lambda *_: self.root.after(0, self._quit_app)),
+            )
+            self._tray = pystray.Icon("xiaobai_unzip", self._tray_image(),
+                                      self._tray_title or "小白解压", menu)
+            threading.Thread(target=self._tray.run, daemon=True).start()
+            return True
+        except Exception as e:
+            self.log(f"托盘图标创建失败：{e}")
+            self._tray = None
+            return False
+
+    def _set_tray_title(self, text):
+        """鼠标悬停在托盘图标上显示的文字（当前任务 + 进度）。"""
+        self._tray_title = text
+        t = getattr(self, "_tray", None)
+        if t is not None:
+            try:
+                t.title = text
+            except Exception:
+                pass
+
+    def _restore_window(self):
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def on_close(self):
+        """点右上角叉：默认缩到右下角托盘，任务继续跑；设置里可以改成直接退出。"""
+        if not bool(getattr(self, "close_to_tray", True)):
+            # 设置成「直接退出」：空闲就退出；有任务在跑时问一句，别白干
+            if self._busy and not messagebox.askyesno(
+                    "正在处理", "现在关闭会打断正在进行的解压/压缩，确定退出吗？"):
+                return
+            self._quit_app()
+            return
+        if self._ensure_tray():
+            try:
+                self.root.withdraw()
+            except Exception:
+                pass
+            state = "正在处理，已转到后台继续" if self._busy else "已缩到右下角托盘"
+            try:
+                self._tray.notify(state + "。右键图标可以退出程序。", "小白解压")
+            except Exception:
+                pass
+            self.log("窗口已收到托盘，任务不受影响；右键托盘图标可退出。")
+            return
+        # 没有托盘可用（极端情况）：任务进行中先确认，避免白干
+        if self._busy:
+            if not messagebox.askyesno("正在处理",
+                                       "没有可用的托盘图标，现在关闭会打断正在进行的解压/压缩。\n确定关闭吗？"):
+                return
+        self._quit_app()
+
+    def _quit_app(self):
+        self._quit_flag = True
+        try:
+            if self._tray is not None:
+                self._tray.stop()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
     def _poll(self):
         try:
             while True:
@@ -519,6 +1111,7 @@ class App:
         st = "disabled" if on else "normal"
 
         def _do():
+            self._busy = bool(on)
             for name in ("btn_zip", "btn_all", "btn_part", "btn_compress"):
                 w = getattr(self, name, None)
                 if w is not None:
@@ -526,6 +1119,8 @@ class App:
                         w.configure(state=st)
                     except Exception:
                         pass
+            if not on:
+                self._set_tray_title("小白解压 · 空闲")
         self.msg_q.put(_do)
 
     # ------------------------------------------------ 进度条
@@ -542,6 +1137,25 @@ class App:
                     bar.set(val)
                 if lbl is not None:
                     lbl.configure(text=text)
+            except Exception:
+                pass
+            # 托盘悬停提示：正在干什么 + 进度 + 文件/包名
+            try:
+                if which == "zip":
+                    what = "压缩中"
+                elif which == "cur":
+                    what = "解压中"
+                else:
+                    what = "解压中"
+                nm = (text or "").strip()
+                if not nm and which == "zip":
+                    nm = os.path.basename(self.out_file.get() or "") if hasattr(self, "out_file") else ""
+                if val >= 100 and what:
+                    self._set_tray_title(f"小白解压 · {what}完成")
+                elif nm:
+                    self._set_tray_title(f"{what} {val}% · {nm}")
+                else:
+                    self._set_tray_title(f"{what} {val}%")
             except Exception:
                 pass
         self.msg_q.put(_do)
@@ -564,8 +1178,27 @@ class App:
             self._push_progress(which, pct, text)
         return cb
 
-    def _mk_dual_progress(self, drive_total=True):
-        """双进度回调：总进度驱动「总进度」条，单文件进度驱动「当前文件」条"""
+    def _push_depth(self, layer: int, total_layer: int, note: str = ""):
+        """工作线程调这个：只往队列里塞，不碰控件"""
+        def _do():
+            bar = getattr(self, "depth_bar", None)
+            lbl = getattr(self, "depth_lbl", None)
+            try:
+                if bar is not None:
+                    bar.set_depth(layer, total_layer)
+                if lbl is not None:
+                    txt = f"第 {layer} 层 / 共 {total_layer} 层"
+                    if note:
+                        txt = f"{txt} · {note}"
+                    lbl.configure(text=txt)
+            except Exception:
+                pass
+        self.msg_q.put(_do)
+
+    def _mk_dual_progress(self, pkg="", base=0.0, span=100.0):
+        """双进度：一条驱动「当前压缩包」（本包整体百分比），一条驱动「总进度」。
+        单文件进度不再单独占一条——机器快的时候它一闪就没，看不出东西。
+        base/span 把本包的百分比映射到总进度的一段：第 1 层 0→50%，第 2 层 50→66%……"""
         state = {"t": 0.0}
 
         def cb(total_pct, cur_pct, name=""):
@@ -573,17 +1206,18 @@ class App:
             if now - state["t"] < 0.08 and total_pct < 100:
                 return
             state["t"] = now
-            if drive_total:
-                self._push_progress("total", total_pct, f"{total_pct}%")
-            text = f"{cur_pct}%"
-            if name:
-                text = f"{name[:20]}  {cur_pct}%"
-            self._push_progress("cur", cur_pct, text)
+            self._push_progress("total", int(base + span * total_pct / 100.0), f"{total_pct}%")
+            short = (pkg or "")[:20]
+            text = f"{total_pct}%"
+            if short:
+                text = f"{short}  {total_pct}%"
+            self._push_progress("cur", total_pct, text)
         return cb
 
     def _reset_progress(self):
         for w in ("zip", "total", "cur"):
             self._push_progress(w, 0, "")
+        self._push_depth(0, 1, "")
     # ------------------------------------------------ 解压流程
     def pick_archive(self):
         ps = filedialog.askopenfilenames(title="选择压缩包（可以按住 Ctrl 多选）")
@@ -597,7 +1231,7 @@ class App:
             self.add_batch(list(ps))
 
     def add_batch(self, paths):
-        """一次选/拖了多个包：进批量模式，点「全解」一次全部解完"""
+        """一次选/拖了多个包：进批量模式，点「全部解压」一次全部解完"""
         self.batch = list(paths)
         self.archive = ""
         self.archive_used = ""
@@ -605,9 +1239,9 @@ class App:
         self.checked.clear()
         self._fill_tree([])
         self.status_lbl.configure(
-            text=f"批量模式 · 已选 {len(self.batch)} 个包 · 点「全解」逐个解到各自的文件夹",
-            foreground=ACCENT)
-        self.arc_lbl.configure(text=f"{len(self.batch)} 个压缩包", foreground=self.P['fg'])
+            text=f"批量模式 · 已选 {len(self.batch)} 个包 · 点「全部解压」逐个解到各自的文件夹",
+            foreground=self.P["accent"])
+        self.arc_lbl.configure(text=f"{len(self.batch)} 个压缩包", foreground=self.P["fg"])
         self.out_var.set("")
         for p in self.batch[:6]:
             self.log(f"  待解 {os.path.basename(p)}")
@@ -615,16 +1249,17 @@ class App:
             self.log(f"  …… 另外 {len(self.batch) - 6} 个")
 
     def _batch_worker(self, paths):
+        """批量：一个包一段总进度，包内再按嵌套层细分"""
         n = len(paths)
+        seg = 100.0 / max(1, n)
         ok_n = 0
         fails = []
-        for i, p in enumerate(paths, 1):
+        for i, p in enumerate(paths):
             self._last_pwd_reason = ""
             self._last_extract_error = ""
-            self._push_progress("total", int((i - 1) / n * 100),
-                                f"{i}/{n}  {os.path.basename(p)[:16]}")
+            self._push_progress("total", int(i * seg), f"{i + 1}/{n}  {os.path.basename(p)[:16]}")
             self._push_progress("cur", 0, "")
-            self.log(f"[{i}/{n}] {os.path.basename(p)}")
+            self.log(f"[{i + 1}/{n}] {os.path.basename(p)}")
             res = self.sz.smart_open(p, self.book.ordered())
             if res["code"] == ERR_PASSWORD:
                 pwd = self._ask_pwd_loop(p)
@@ -639,7 +1274,8 @@ class App:
                 continue
             out = default_out_dir(p, res["entries"])
             got = self._run_deep_extract(out, None, res["archive_used"],
-                                         res["matched_password"] or "", show_done=False)
+                                         res["matched_password"] or "", show_done=False,
+                                         base=i * seg, span=seg)
             if got:
                 ok_n += 1
             else:
@@ -697,7 +1333,39 @@ class App:
         self.batch = []          # 单包流程，退出批量模式
         self.status_lbl.configure(text="正在识别并尝试密码……", foreground="#c08a00")
         self.arc_lbl.configure(text=os.path.basename(path), foreground=self.P['fg'])
+        # .pkg 不是 7z 认得的东西，先进阶版的壁纸解析看一眼
+        if wepkg is not None:
+            try:
+                if wepkg.is_pkg(path):
+                    threading.Thread(target=self._open_pkg_worker, args=(path,),
+                                     daemon=True).start()
+                    return
+            except Exception:
+                pass
         threading.Thread(target=self._open_worker, args=(path,), daemon=True).start()
+
+    def _open_pkg_worker(self, path: str):
+        """壁纸包：只列表，不解压，等用户点全部解压再动手"""
+        try:
+            rows = wepkg.list_pkg(path)
+        except Exception as e:
+            self.msg_q.put(lambda: messagebox.showwarning("打不开这个包", str(e)[:200]))
+            return
+        ents = [Entry(p, False, int(s or 0)) for p, s, _d in rows]
+
+        def _do():
+            self.archive = path
+            self.archive_used = path
+            self.password = None
+            self.entries = ents
+            self.checked.clear()
+            self.status_lbl.configure(
+                text=f"壁纸包 · 共 {len(ents)} 项 · 直接解压即可",
+                foreground=self.P["accent"])
+            self._fill_tree(ents)
+            self.out_var.set(default_out_dir(path, ents))
+            self.log(f"打开壁纸包 {os.path.basename(path)}：{len(ents)} 项")
+        self.msg_q.put(_do)
 
     def _open_worker(self, path: str):
         res = self.sz.smart_open(path, self.book.ordered())
@@ -737,7 +1405,7 @@ class App:
         else:
             pwd = "无需密码"
         self.status_lbl.configure(
-            text=f"格式 {fmt} · {mode} · {pwd} · 共 {len(self.entries)} 项", foreground=ACCENT)
+            text=f"格式 {fmt} · {mode} · {pwd} · 共 {len(self.entries)} 项", foreground=self.P["accent"])
         self._fill_tree(self.entries)
         self.out_var.set(default_out_dir(self.archive, self.entries))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，{len(self.entries)} 项，{pwd}")
@@ -751,7 +1419,7 @@ class App:
         self._fill_tree([])
         self.out_var.set(default_out_dir(self.archive, []))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，"
-                 f"文件名也被加密了，点「全解」时会让你输入密码")
+                 f"文件名也被加密了，点「全部解压」时会让你输入密码")
 
     def _open_failed(self, res):
         # 别让上一个包的内容留在界面上误导人
@@ -765,16 +1433,143 @@ class App:
     def _fill_tree(self, entries):
         for i in self.tree.get_children():
             self.tree.delete(i)
+        # 目录亮一点、加粗；文件常规色。配合缩进，层级一眼能分出来
+        try:
+            self.tree.tag_configure("dir", foreground=self.P["fg"],
+                                    font=(UI_FONT, 9, "bold"))
+            self.tree.tag_configure("file",
+                                    foreground="#c3c7cd" if self.dark else "#454545")
+        except Exception:
+            pass
         self.dir_map = {}
+        n = 0
         for parent, iid, text, is_dir, size_text in build_tree_rows(entries):
             if parent and not self.tree.exists(parent):
                 parent = ""
             try:
                 self.tree.insert(parent, "end", iid=iid, text=text,
-                                 values=(size_text,), open=True)
+                                 values=(size_text,), open=True,
+                                 tags=("dir" if is_dir else "file",))
                 self.dir_map[iid] = is_dir
+                n += 1
             except Exception:
                 pass
+        self._sync_empty_hint(n == 0)
+
+    def _sync_empty_hint(self, empty: bool):
+        """目录空的时候给一句引导，不空就藏起来。"""
+        lbl = getattr(self, "empty_lbl", None)
+        if lbl is None:
+            return
+        try:
+            if empty:
+                lbl.place(relx=0.5, rely=0.42, anchor="center")
+            else:
+                lbl.place_forget()
+        except Exception:
+            pass
+
+    # ---------- 把条目拖出窗口（拖到桌面 = 只解这一个）
+    def _drag_temp_root(self):
+        d = os.path.join(tempfile.gettempdir(), "小白解压拖出")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _on_drag_out(self, event):
+        """tkdnd 的 <<DragInitCmd>>：返回 (动作, 格式, 数据)。数据是磁盘上的真实路径，
+        所以先把这一条目单独解到临时目录，再交给系统拖过去。"""
+        try:
+            row_y = event.y_root - self.tree.winfo_rooty()
+            iid = self.tree.identify_row(row_y)
+            sel = self.tree.selection()
+            if sel and (not iid or iid not in sel):
+                iid = sel[0]
+            if not iid or not self.archive_used:
+                return (REFUSE_DROP, DND_FILES, "")
+            path = self._prepare_drag_payload(iid)
+            if not path:
+                return (REFUSE_DROP, DND_FILES, "")
+            self._internal_drag.add(os.path.abspath(path))
+            return ((COPY,), (DND_FILES,), (path,))
+        except Exception as e:
+            self.log(f"拖出失败：{e}")
+            return (REFUSE_DROP, DND_FILES, "")
+
+    def _prepare_drag_payload(self, iid):
+        """把一个条目解到临时目录，返回可直接拖给资源管理器的路径。"""
+        if self._drag_busy:
+            return None
+        is_dir = self.dir_map.get(iid, False)
+        item = (iid + "/*") if is_dir else iid
+        base = os.path.basename(iid.rstrip("/")) or "解压内容"
+        root_dir = self._drag_temp_root()
+        # 时间戳目录：避免同名兄弟互相覆盖，也方便系统复制完自己清理
+        dst = os.path.join(root_dir, f"{base}_{time.strftime('%H%M%S')}")
+        try:
+            if os.path.isdir(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            os.makedirs(dst, exist_ok=True)
+        except Exception:
+            dst = root_dir
+
+        self._drag_busy = True
+        try:
+            self.log(f"正在准备拖出「{base}」…（大文件要等一下）")
+            try:
+                self.status_lbl.configure(text=f"正在解出「{base}」用于拖出，请稍候…",
+                                          foreground=ACCENT)
+            except Exception:
+                pass
+
+            box = {"code": None, "msg": ""}
+
+            def work():
+                c, m = self.sz.extract(self.archive_used, dst, self.password or "",
+                                       [item], None)
+                box["code"], box["msg"] = c, m
+
+            th = threading.Thread(target=work, daemon=True)
+            th.start()
+            # 解压在工作线程里跑，这边把界面事件泵起来，不然窗口会假死
+            while th.is_alive():
+                try:
+                    self.root.update()
+                except Exception:
+                    break
+                time.sleep(0.05)
+
+            if box["code"] != OK and box["code"] == ERR_PASSWORD and not self.password:
+                pwd = self._ask_pwd_from_worker(
+                    f"「{base}」这个包需要密码才能解出来，请输入：")
+                if pwd:
+                    self.password = pwd
+                    self.book.add(pwd, os.path.basename(str(self.archive_used)))
+                    c, m = self.sz.extract(self.archive_used, dst, pwd, [item], None)
+                    box["code"], box["msg"] = c, m
+
+            if box["code"] != OK:
+                self.log(f"拖出失败（code={box['code']}）：{(box['msg'] or '')[-200:]}")
+                try:
+                    self.status_lbl.configure(text="拖出失败，详情看日志", foreground="#c0392b")
+                except Exception:
+                    pass
+                return None
+
+            out_path = os.path.join(dst, *[x for x in iid.split("/") if x])
+            if os.path.exists(out_path):
+                try:
+                    self.status_lbl.configure(text=f"已准备好，可以把「{base}」拖出去了", foreground=self.P["accent"])
+                except Exception:
+                    pass
+                return out_path
+            # 某些包会多套一层目录，退一步找唯一的顶层项
+            tops = [os.path.join(dst, n) for n in os.listdir(dst)]
+            if len(tops) == 1 and os.path.exists(tops[0]):
+                return tops[0]
+            self.log(f"拖出后没找到预期的条目：{iid}")
+            return None
+        finally:
+            self._drag_busy = False
 
     def _toggle_check(self, event):
         iid = self.tree.identify_row(event.y)
@@ -799,12 +1594,19 @@ class App:
         if d:
             self.out_var.set(d)
 
+    def _on_del_unzip_toggle(self):
+        """勾了「删除原包」就必须校验通过才能删，所以自动把校验勾上。"""
+        if self.del_after_unzip_var.get() and not self.verify_unzip_var.get():
+            self.verify_unzip_var.set(True)
+            self.log("已自动开启「解压后校验」：删除原包必须先校验通过")
+
     def do_extract(self, all_items=False):
         if self.batch and all_items:
             # 一次选了多个包：各自解到各自的文件夹
             self.busy(True)
             self._push_progress("total", 0, "开始")
-            threading.Thread(target=self._batch_worker, args=(list(self.batch),), daemon=True).start()
+            threading.Thread(target=self._batch_worker, args=(list(self.batch),),
+                             daemon=True).start()
             return
         if not self.archive:
             messagebox.showinfo("提示", "先选一个压缩包")
@@ -817,9 +1619,15 @@ class App:
             items = None
         else:
             if not self.checked:
-                messagebox.showinfo("提示", "双击勾选要解压的条目，或者点「全解」")
+                messagebox.showinfo("提示", "双击勾选要解压的条目，或者点「全部解压」")
                 return
             items = collect_extract_items(self.checked, self.dir_map)
+        if self.del_after_unzip_var.get():
+            if not messagebox.askyesno(
+                    "确认删除",
+                    "只有校验通过才会删除原压缩包：\n"
+                    f"{os.path.basename(str(self.archive_used))}\n\n继续吗？"):
+                return
         self.log(f"开始解压 {len(items) if items else '全部'} 项 → {out}")
         self.busy(True)
         self._reset_progress()
@@ -842,7 +1650,8 @@ class App:
                 messagebox.showwarning("解压失败", tb.splitlines()[-1])
             self.msg_q.put(done_err)
 
-    def _run_deep_extract(self, out, items, archive_used, password, show_done=True):
+    def _run_deep_extract(self, out, items, archive_used, password, show_done=True,
+                          base=0.0, span=100.0):
         """逐层解开：每解完一层就扫产物，还有压缩包就继续解，中间包解完就删。
         最多 5 层，防止无限套娃。返回 True 表示这一包成功。"""
         out = os.path.abspath(out)
@@ -861,31 +1670,41 @@ class App:
         pre_existing = {os.path.abspath(p) for p in find_archives_in(out)}
 
         layer = 1
+        # 选了分卷里的任意一卷（part2/part3/.r01…）都自动改用第一卷，
+        # 否则 7z 会把它当成单卷打开，报「无法作为压缩包打开」
+        _fv = first_volume(archive_used)
+        if _fv and os.path.abspath(_fv) != os.path.abspath(archive_used):
+            self.log(f"这是分卷，自动从第一卷开始解：{os.path.basename(_fv)}")
+            archive_used = _fv
         cur = [os.path.abspath(archive_used)]
         processed = set()
         final_archives = set()
+        discovered = 1                      # 已发现的层数，发现新嵌套包就 +1
         self._push_progress("cur", 0, "")
-        self._push_progress("total", 0, "开始")
-        is_batch = len(self.batch) > 1
+        self._push_progress("total", int(base), "开始")
+        self._push_depth(1, 1, "开始")
 
         while cur and layer <= self.MAX_DEPTH:
+            self._push_depth(layer, discovered)
             if layer > 1:
                 self.log(f"— 第 {layer} 层：发现 {len(cur)} 个嵌套压缩包，继续解 —")
+            # 总进度按层递进：第 1 层 0→50%，第 2 层 50→66%，第 3 层 66→75%……
+            # base/span 是整段的大区间（批量模式下每个包占一段）
+            l_base = base + span * (layer - 1) / layer
+            l_span = span * (layer / (layer + 1) - (layer - 1) / layer)
+            n_arc = max(1, len(cur))
             nxt = []
-            total_n = len(processed) + len(cur)
-            for arc in cur:
+            for i_arc, arc in enumerate(cur):
                 if arc in processed:
                     continue
                 processed.add(arc)
                 dst = out if layer == 1 else out_dir_for(arc)
-                done_n = len(processed) - 1
-                if is_batch:
-                    self._push_progress("total", int(done_n / max(total_n, 1) * 100),
-                                        f"第 {layer} 层  {os.path.basename(arc)[:20]}")
+                before = _snap_files(dst)
                 # 进度换算都在 _extract_one_layer 内部做，别在外面再包一层
-                dual = self._mk_dual_progress(drive_total=not is_batch)
-                ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual,
-                                                  show_fail=not is_batch)
+                dual = self._mk_dual_progress(pkg=os.path.basename(arc),
+                                              base=l_base + l_span * i_arc / n_arc,
+                                              span=l_span / n_arc)
+                ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual)
                 if not ok:
                     if show_done:
                         self.msg_q.put(lambda: self.busy(False))
@@ -897,12 +1716,16 @@ class App:
                 if layer >= 2:
                     n = delete_with_volumes(arc)
                     self.log(f"   ↳ 已清掉中间包 {os.path.basename(arc)}（连同分卷共 {n} 个文件）")
-                found = find_archives_in(dst, skip=pre_existing)
+                found = find_archives_in(dst, skip=pre_existing, only_files=_snap_files(dst) - before)
                 for a in found:
                     ap = os.path.abspath(a)
                     if ap not in processed:
                         nxt.append(ap)
             cur = nxt
+            if cur:
+                # 又发现了嵌套包 → 层数往上长，进度条立刻多一格
+                discovered = layer + 1
+                self._push_depth(layer, discovered, f"又发现 {len(cur)} 个")
             layer += 1
             if cur and layer > self.MAX_DEPTH:
                 final_archives = set(cur)
@@ -925,11 +1748,45 @@ class App:
                      "已原样保留，没有删除。")
         self.log(f"递归解压完成：共 {n_files} 个文件，{human_size(total_bytes)}{extra}")
         self._push_progress("cur", 100, "完成")
-        self._push_progress("total", 100, "完成")
+        # 批量模式下只推到这一段的上界，整段的 100% 留给 _batch_worker 收尾
+        self._push_progress("total", int(base + span), "完成")
+        self._push_depth(min(layer - 1, discovered), discovered, "完成")
+
+        # ---- 校验 + 按需删除原包 ----
+        verify_note = ""
+        verified_ok = None
+        if self.verify_unzip_var.get() and not (wepkg is not None and wepkg.is_pkg(archive_used)):
+            self._push_progress("total", 100, "校验中")
+            self.log("开始校验：按包内清单逐条比对大小与 CRC…")
+
+            def vprog(n, name):
+                self._push_progress("cur", 0, f"校验 {n} 个：{name[:18]}")
+
+            vok, vmsg = self.sz.verify_extracted(archive_used, out, items,
+                                                 password or "", progress=vprog)
+            verified_ok = vok
+            verify_note = "\n\n【校验通过】" + vmsg if vok else "\n\n【校验失败】" + vmsg
+            self.log(("校验通过：" if vok else "校验失败：") + vmsg)
+            self._push_progress("cur", 100, "校验完成")
+
+        del_note = ""
+        if verified_ok and self.del_after_unzip_var.get():
+            try:
+                n = delete_with_volumes(archive_used)
+                del_note = f"\n\n已删除原压缩包（含分卷 {n} 个文件）"
+                self.log(f"校验通过，已删除原包 {os.path.basename(archive_used)}（含分卷 {n} 个文件）")
+            except Exception as e:
+                del_note = f"\n\n删除原包失败：{e}"
+                self.log(del_note.strip())
+        elif self.del_after_unzip_var.get() and verified_ok is False:
+            del_note = "\n\n校验未通过，原压缩包已保留"
+            self.log("校验未通过，已跳过删除")
 
         def done_ok():
             self.busy(False)
-            messagebox.showinfo("完成", f"已解压到：\n{out}\n\n最终 {n_files} 个文件{extra}")
+            messagebox.showinfo("完成",
+                                f"已解压到：\n{out}\n\n最终 {n_files} 个文件{extra}"
+                                f"{verify_note}{del_note}")
         if show_done:
             self.msg_q.put(done_ok)
         return True
@@ -950,6 +1807,31 @@ class App:
         except Exception:
             return 1, []
 
+    def _extract_pkg_one(self, archive, dst, items, progress=None):
+        """壁纸包解析：wepkg 自己解 .tex，不需要密码，也不会有嵌套包"""
+        def cb(n, name=""):
+            if progress:
+                try:
+                    progress(n, 0, name or "")
+                except TypeError:
+                    progress(n, 0)
+                except Exception:
+                    pass
+        try:
+            code, msg, stats = wepkg.extract_pkg(archive, dst, items, cb)
+        except Exception as e:
+            self._last_extract_error = f"壁纸包解析出错：{e}"
+            self.log(f"   壁纸包解包出错：{e}")
+            return False, None
+        made = stats.get("files", 0)
+        self.log(f"   壁纸包 {os.path.basename(archive)}：解出 {made} 个文件"
+                 f"（png {stats.get('png', 0)} / jpg {stats.get('jpg', 0)}）")
+        if code != OK:
+            self._last_extract_error = msg or "壁纸包解析失败"
+            self.log(f"   壁纸包解不开（code={code}）：{msg}")
+            return False, None
+        return True, None
+
     def _dir_bytes(self, d):
         tot = 0
         for r_, _x, fs in os.walk(d):
@@ -960,11 +1842,14 @@ class App:
                     pass
         return tot
 
-    def _extract_one_layer(self, archive, dst, items, progress=None, show_fail=True):
+    def _extract_one_layer(self, archive, dst, items, progress=None):
         """解一层。密码本没命中就弹框问用户，输对了自动存进密码本。返回 (成功?, 密码)"""
         self._last_pwd_reason = ""
         self._last_extract_error = ""
         os.makedirs(dst, exist_ok=True)
+        # 壁纸包（scene.pkg）不走 7z，交给 wepkg 自己解
+        if wepkg is not None and wepkg.is_pkg(archive):
+            return self._extract_pkg_one(archive, dst, items, progress)
         total_bytes, ents = self._pkg_uncompressed(archive)
         base_size = self._dir_bytes(dst)   # 已有文件不算我们的进度
 
@@ -1023,9 +1908,21 @@ class App:
 
         watcher = DirProgress(dst, total_bytes, on_dir, baseline=base_size).start()
 
+        # 候选密码 = 密码本 + 同目录说明文件里写的「解压码：xxx」
+        cands = list(self.book.ordered())
+        try:
+            hints = scan_password_hints(os.path.dirname(os.path.abspath(archive)))
+        except Exception:
+            hints = []
+        if hints:
+            self.log("从同目录说明文件里读到候选密码：" + "、".join(hints))
+            for h in hints:
+                if h not in cands:
+                    cands.append(h)
+
         try:
             code, pwd, msg = self.sz.extract_with_passwords(
-                archive, dst, self.book.ordered(), items, on_7z)
+                archive, dst, cands, items, on_7z)
         finally:
             watcher.stop(final_pct=100)
 
@@ -1064,12 +1961,11 @@ class App:
         self._last_extract_error = self._last_pwd_reason
         self.log(f"   解不开 {os.path.basename(archive)}（code={code}）：{warn}")
 
-        if show_fail:
-            def warn_box():
-                messagebox.showwarning(
-                    "解压失败",
-                    f"{os.path.basename(archive)} 解不开（错误码 {code}）\n\n{warn[:300]}")
-            self.msg_q.put(warn_box)
+        def warn_box():
+            messagebox.showwarning(
+                "解压失败",
+                f"{os.path.basename(archive)} 解不开（错误码 {code}）\n\n{warn[:300]}")
+        self.msg_q.put(warn_box)
         return False, None
 
     def _ask_pwd_from_worker(self, tip):
@@ -1118,6 +2014,10 @@ class App:
         self.src_list.delete(0, "end")
         for s in self.sources:
             self.src_list.insert("end", s)
+        n = len(self.sources)
+        hint = getattr(self, "src_hint", None)
+        if hint is not None and "text" in hint.keys():
+            hint.configure(text=f"共 {n} 项" if n else "未添加文件")
         if self.sources and not self.out_file.get().strip():
             self.out_file.set(suggest_out_file(self.sources[0], self.fmt_var.get()))
 
@@ -1127,27 +2027,46 @@ class App:
         if p:
             self.out_file.set(p)
 
-    def _on_vol_selected(self, event=None):
-        val = self.vol_var.get()
-        if val == "自定义…":
-            text = simpledialog.askstring(
-                "自定义分卷", "输入每个分卷的大小，例如 200MB、1.5GB、512KB：",
-                initialvalue="200MB", parent=self.root)
-            if not text:
-                self.vol_var.set(getattr(self, "_last_vol", "不分卷"))
-                return
-            text = text.strip().upper().replace(" ", "")
-            m = re.match(r"^([0-9]+(?:\.[0-9]+)?)(KB|MB|GB)$", text)
-            if not m or float(m.group(1)) <= 0:
-                messagebox.showinfo("分卷大小不对", "请输入大于 0 的数值，并带 KB / MB / GB，例如 200MB、1.5GB。", parent=self.root)
-                self.vol_var.set(getattr(self, "_last_vol", "不分卷"))
-                return
-            key = "自定义 " + text
-            values = list(self.vol_combo["values"])
-            if key not in values:
-                self.vol_combo.configure(values=values + [key])
-            self.vol_var.set(key)
-        self._last_vol = self.vol_var.get()
+    SEP = "  ·  "
+
+    def _refresh_pwd_pick(self):
+        """把密码本里的密码刷进下拉栏；每次展开都重新读，新加的密码立刻能用"""
+        vals = []
+        for it in getattr(self.book, "items", []) or []:
+            p = (it.get("password") or "").strip()
+            if not p:
+                continue
+            note = (it.get("note") or "").strip()
+            vals.append(p + (self.SEP + note if note else ""))
+        if not vals:
+            vals = ["（密码本里还没有密码）"]
+        self.pwd_pick.configure(values=vals)
+        # 框里放个占位提示，打开下拉才看具体条目
+        self.pwd_pick.set("（密码本）" if not vals[0].startswith("（") else "（本空）")
+
+    def _on_pick_pwd(self, event=None):
+        v = self.pwd_pick.get()
+        if not v or v.startswith("（"):
+            self.pwd_pick.set("（密码本）")
+            return
+        self.zip_pwd.set(v.split(self.SEP)[0].strip())
+        self.pwd_pick.selection_clear()
+
+    def _on_vol_mode(self, event=None):
+        """切换分卷方式：按大小显示大小下拉，按数量显示份数输入。"""
+        for r in (self.vol_size_row, self.vol_cnt_row):
+            r.pack_forget()
+        mode = self.vol_mode_var.get()
+        if mode == "按大小":
+            self.vol_size_row.pack(fill="x", pady=(0, 5), after=self.vol_row)
+        elif mode == "按数量":
+            self.vol_cnt_row.pack(fill="x", pady=(0, 5), after=self.vol_row)
+
+    def _on_del_zip_toggle(self):
+        """勾了「删除源文件」就必须校验通过才能删，所以自动把校验勾上。"""
+        if self.del_after_zip_var.get() and not self.verify_zip_var.get():
+            self.verify_zip_var.set(True)
+            self.log("已自动开启「压缩后校验」：删除源文件必须先校验通过")
 
     def do_compress(self):
         if not self.sources:
@@ -1158,10 +2077,16 @@ class App:
             messagebox.showinfo("提示", "先指定输出文件")
             return
         lv = self.level_var.get()
-        vol = self.vol_var.get()
         pwd = self.zip_pwd.get()
         fmt = self.fmt_var.get()
-        # 极限档大文件提示
+        try:
+            layers = int(str(self.layers_var.get()).strip() or "1")
+        except Exception:
+            layers = 1
+        layers = max(1, min(layers, self.MAX_DEPTH))
+        self.layers_var.set(str(layers))
+
+        # 先算要压的总量：按数量分卷要拿它均分
         total = 0
         for s in self.sources:
             if os.path.isfile(s):
@@ -1173,19 +2098,233 @@ class App:
                             total += os.path.getsize(os.path.join(r, fn))
                         except Exception:
                             pass
+
+        mode = self.vol_mode_var.get()
+        if mode == "按大小":
+            num = str(self.vol_var.get()).strip().replace(" ", "")
+            try:
+                if float(num) <= 0:
+                    raise ValueError
+            except Exception:
+                messagebox.showinfo("提示", "分卷大小填大于 0 的数字，单位选 KB / MB / GB。")
+                return
+            vol = f"自定义 {num}{self.vol_unit_var.get() or 'MB'}"
+        elif mode == "按数量":
+            try:
+                n = max(2, min(99, int(str(self.vol_n_var.get()).strip() or "4")))
+            except Exception:
+                n = 4
+            self.vol_n_var.set(str(n))
+            if total <= 0:
+                vol = "不分卷"
+            else:
+                # 每卷 = 原始总量 / 份数，按 KB 取整；压缩后体积会小些，卷数可能比份数少
+                kb = max(1, math.ceil(total / n / 1024))
+                vol = f"自定义 {kb}KB"
+        else:
+            vol = "不分卷"
+
+        if layers > 1 and vol != "不分卷":
+            messagebox.showinfo("提示", "嵌套压缩要整包再套一层，分卷会关掉，改成不分卷。")
+            vol = "不分卷"
+            self.vol_mode_var.set("不分卷")
+            self._on_vol_mode()
+
         if "极限" in lv and total > 2 * 1024 ** 3:
             if not messagebox.askyesno("提醒",
                                        f"要压的数据约 {human_size(total)}，极限压缩会非常慢。\n仍然继续吗？"):
                 return
-        self.log(f"开始压缩：{lv}｜{vol}｜线程 {self.threads}｜格式 {fmt} → {out}")
+        if self.del_after_zip_var.get():
+            names = "\n".join("  " + os.path.basename(s.rstrip("\\/")) for s in self.sources[:8])
+            more = f"\n  …等共 {len(self.sources)} 项" if len(self.sources) > 8 else ""
+            if not messagebox.askyesno(
+                    "确认删除源文件",
+                    "只有校验通过才会删除这些源文件（文件夹会整个删掉）：\n"
+                    f"{names}{more}\n\n继续吗？"):
+                return
+        self.log(f"开始压缩：{lv}｜{vol}｜线程 {self.threads}｜格式 {fmt}"
+                 f"{'｜嵌套 %d 层' % layers if layers > 1 else ''} → {out}")
         self.busy(True)
         self._push_progress("zip", 0, "开始")
         threading.Thread(target=self._compress_worker,
-                         args=(list(self.sources), out, lv, vol, pwd, self.threads, fmt), daemon=True).start()
+                         args=(list(self.sources), out, lv, vol, pwd, self.threads, fmt, layers),
+                         daemon=True).start()
 
-    def _compress_worker(self, srcs, out, lv, vol, pwd, threads, fmt):
+    def _sha256_of(self, path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                b = f.read(1024 * 1024 * 4)
+                if not b:
+                    break
+                h.update(b)
+        return h.hexdigest()
+
+    DRAG_VERIFY_BAT = r"""@echo off
+chcp 936 >nul 2>nul
+title 压缩包完整性校验
+setlocal enabledelayedexpansion
+
+if "%~1"=="" (
+  echo.
+  echo   用法：把压缩包（或它的任意一卷）拖到本文件图标上，
+  echo         程序会自动算出 SHA-256，并告诉你有没有损坏。
+  echo.
+  pause
+  exit /b 0
+)
+
+set "FILE=%~f1"
+set "DIR=%~dp0"
+set "FOUND="
+for %%s in ("%DIR%*.sha256") do set "FOUND=1"
+if not defined FOUND (
+  echo.
+  echo   这个文件夹里没有 .sha256 校验文件，没法校验。
+  echo   请把校验文件和压缩包放在一起。
+  echo.
+  pause
+  exit /b 1
+)
+
+echo.
+echo   文件：%~nx1
+echo   正在计算 SHA-256，大文件请稍等 ...
+set "GOT="
+for /f "skip=1 delims=" %%a in ('certutil -hashfile "%FILE%" SHA256') do (
+  if not defined GOT set "GOT=%%a"
+)
+set "GOT=%GOT: =%"
+if not defined GOT (
+  echo   算不出校验值，文件可能读不了或者没下载完整。
+  echo.
+  pause
+  exit /b 1
+)
+echo   本机算出：%GOT%
+echo.
+findstr /i /c:"%GOT%" "%DIR%*.sha256" >nul 2>nul
+if errorlevel 1 (
+  echo   [失败] 校验值和记录对不上 —— 文件已损坏或被改动，请重新下载
+) else (
+  echo   [通过] 文件完好，可以放心使用
+)
+echo.
+pause
+endlocal
+"""
+
+    def _write_checksum_files(self, archive):
+        """给压缩包（含分卷）生成 .sha256 和「拖我校验.bat」，返回给用户看的说明。"""
+        d = os.path.dirname(os.path.abspath(archive)) or "."
+        files = []
+        vol = split_volume(os.path.basename(archive))
+        if vol:
+            stem = vol[0]
+            try:
+                for f in sorted(os.listdir(d)):
+                    v = split_volume(f)
+                    if v and v[0] == stem:
+                        files.append(os.path.join(d, f))
+            except Exception:
+                files = []
+        if not files:
+            files = [archive]
+
+        lines = []
+        for p in files:
+            self.log(f"计算校验值：{os.path.basename(p)} …")
+            try:
+                lines.append(f"{self._sha256_of(p)}  {os.path.basename(p)}")
+            except Exception as e:
+                self.log(f"算不出 {os.path.basename(p)} 的校验值：{e}")
+        if not lines:
+            return ""
+
+        base = split_volume(os.path.basename(archive))
+        sum_name = (base[0] if base else os.path.splitext(os.path.basename(archive))[0]) + ".sha256"
+        sum_path = os.path.join(d, sum_name)
+        try:
+            with open(sum_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception as e:
+            self.log(f"校验文件写不出来：{e}")
+            return ""
+
+        bat_path = os.path.join(d, "拖我校验.bat")
+        try:
+            if not os.path.exists(bat_path):
+                with open(bat_path, "w", encoding="gbk", errors="replace", newline="\r\n") as f:
+                    f.write(self.DRAG_VERIFY_BAT)
+        except Exception as e:
+            self.log(f"校验脚本写不出来：{e}")
+
+        self.log(f"已生成校验文件：{sum_name}" + ("，拖我校验.bat" if os.path.exists(bat_path) else ""))
+        return f"\n\n校验文件：{sum_name}（把压缩包拖到「拖我校验.bat」上即可验完整）"
+
+    def _compress_worker(self, srcs, out, lv, vol, pwd, threads, fmt, layers=1):
         cb = self._mk_progress("zip")
         code, msg = self.sz.compress(srcs, out, lv, vol, pwd, threads, fmt, progress=cb)
+
+        # 嵌套：把压好的包整体再套一层，中间层压完就删，只留最外层
+        if code == OK and layers > 1:
+            stem, ext = os.path.splitext(out)
+            cur, ok = out, True
+            for i in range(2, layers + 1):
+                outer = f"{stem}_层{i}{ext}"
+                self._push_progress("zip", 0, f"套第 {i} 层")
+                self.log(f"嵌套压缩：第 {i} 层 → {os.path.basename(outer)}")
+                c2, m2 = self.sz.compress([cur], outer, lv, "不分卷", pwd, threads, fmt,
+                                          progress=cb)
+                if c2 != OK:
+                    code, msg, ok = c2, m2, False
+                    break
+                try:
+                    os.remove(cur)
+                except Exception:
+                    pass
+                cur = outer
+            if ok:
+                out = cur
+        verify_note = ""
+        verified_ok = None
+        if code == OK and self.verify_zip_var.get():
+            self._push_progress("zip", 100, "校验中")
+            self.log("开始校验压缩包：重算 CRC…" + ("（分卷需要全部就位）" if vol != "不分卷" else ""))
+            tcode, terr = self.sz.test(out, pwd)
+            verified_ok = (tcode == OK)
+            verify_note = "\n\n【校验通过】压缩包完整，可正常解压" if verified_ok \
+                else "\n\n【校验失败】" + (terr or "")[-300:]
+            self.log(("压缩包校验通过" if verified_ok else "压缩包校验失败：" + (terr or "")[-300:]))
+
+        sum_note = ""
+        if code == OK and getattr(self, "mk_sum_var", None) is not None and self.mk_sum_var.get():
+            self._push_progress("zip", 100, "生成校验文件")
+            sum_note = self._write_checksum_files(out)
+
+        del_note = ""
+        if code == OK and verified_ok and self.del_after_zip_var.get():
+            gone = 0
+            failed = []
+            for s in srcs:
+                try:
+                    if os.path.isdir(s):
+                        shutil.rmtree(s)
+                    else:
+                        os.remove(s)
+                    gone += 1
+                except Exception as e:
+                    failed.append(f"{s}: {e}")
+            del_note = f"\n\n已删除源文件 {gone} 个"
+            if failed:
+                del_note += f"，{len(failed)} 个删不掉：\n" + "\n".join(failed[:5])
+            self.log(f"校验通过，已删除源文件 {gone} 个" + (f"，失败 {len(failed)} 个" if failed else ""))
+            if gone:
+                self.msg_q.put(self.clear_src)
+        elif self.del_after_zip_var.get() and verified_ok is False:
+            del_note = "\n\n校验未通过，源文件已保留"
+            self.log("校验未通过，已跳过删除源文件")
+
         if code == OK:
             self.log(f"压缩完成：{out}")
             self._push_progress("zip", 100, "完成")
@@ -1196,7 +2335,7 @@ class App:
         def done():
             self.busy(False)
             if code == OK:
-                messagebox.showinfo("完成", f"已生成：\n{out}")
+                messagebox.showinfo("完成", f"已生成：\n{out}{verify_note}{sum_note}{del_note}")
             else:
                 messagebox.showwarning("压缩失败", f"错误码 {code}")
         self.msg_q.put(done)
@@ -1250,20 +2389,64 @@ class App:
         return os.path.join(self.base_dir, "settings.json")
 
     def _load_dark(self):
-        try:
-            import json
-            with open(self._settings_path(), "r", encoding="utf-8") as f:
-                return bool(json.load(f).get("dark", False))
-        except Exception:
-            return False
+        return bool(self._setting("dark", False))
 
     def _save_dark(self):
+        self._set_setting("dark", bool(self.dark))
+
+    # ---------- 通用设置（settings.json）
+    def _read_settings(self):
+        import json
         try:
-            import json
+            with open(self._settings_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _setting(self, key, default=None):
+        return self._read_settings().get(key, default)
+
+    def _set_setting(self, key, value):
+        import json
+        data = self._read_settings()
+        data[key] = value
+        try:
             with open(self._settings_path(), "w", encoding="utf-8") as f:
-                json.dump({"dark": bool(self.dark)}, f, ensure_ascii=False)
+                json.dump(data, f, ensure_ascii=False)
         except Exception:
             pass
+
+    def create_desktop_shortcut(self):
+        """在桌面创建一个指向本程序的快捷方式，返回 (成功?, 路径或错误)。"""
+        try:
+            if getattr(sys, "frozen", False):
+                exe = os.path.abspath(sys.executable)
+            else:
+                exe = os.path.abspath(os.path.join(self.base_dir, "小白解压.exe"))
+            if not os.path.isfile(exe):
+                return False, f"找不到程序本体：{exe}"
+            workdir = os.path.dirname(exe)
+            ps = ("$d=[Environment]::GetFolderPath('Desktop');"
+                  "$p=Join-Path $d '小白解压.lnk';"
+                  "$w=New-Object -ComObject WScript.Shell;"
+                  "$s=$w.CreateShortcut($p);"
+                  f"$s.TargetPath='{exe}';"
+                  f"$s.WorkingDirectory='{workdir}';"
+                  f"$s.IconLocation='{exe},0';"
+                  "$s.Description='小白解压';"
+                  "$s.Save();"
+                  "Write-Output $p")
+            r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                "-Command", ps],
+                               capture_output=True, timeout=60)
+            out = (r.stdout or b"").decode("mbcs", "ignore").strip()
+            if r.returncode == 0 and out:
+                return True, out.splitlines()[-1].strip()
+            err = (r.stderr or b"").decode("mbcs", "ignore").strip()
+            return False, err[-300:] or "创建失败"
+        except Exception as e:
+            return False, str(e)
 
     def _paint_bar(self, bar):
         try:
@@ -1281,6 +2464,7 @@ class App:
 
     def _rebuild_all(self):
         keep_archive = self.archive
+        keep_page = getattr(self, "_page", "unzip")
         keep_out = ""
         try:
             keep_out = self.out_var.get()
@@ -1288,7 +2472,9 @@ class App:
             pass
         for w in self.root.winfo_children():
             w.destroy()
-        for n in ("btn_zip", "btn_all", "btn_part", "btn_compress",
+        for n in ("btn_zip", "btn_all", "btn_part", "btn_compress", "btn_back",
+                  "bar_unzip", "bar_zip", "page_unzip", "page_zip", "switch_bar",
+                  "page_btns", "_zip_win",
                   "log_text", "src_list", "pwd_tree", "theme_btn", "zip_bar",
                   "total_bar", "cur_bar"):
             if hasattr(self, n):
@@ -1299,6 +2485,8 @@ class App:
         self._build_style()
         self._build_ui()
         self._bind_drop()
+        if keep_page == "zip":
+            self.switch_page("zip")
         if keep_out:
             try:
                 self.out_var.set(keep_out)
@@ -1323,21 +2511,41 @@ class App:
         win.after(300, lambda: self._sync_titlebar(win))
         return win, fr
 
-    def open_compress(self):
-        win = getattr(self, "_zip_win", None)
-        if win is not None and win.winfo_exists():
-            win.deiconify()
-            win.lift()
-            win.focus_force()
-            return
-        win, fr = self._new_dialog("压缩 · 小白解压", 860, 620)
-        self._zip_win = win
-        self._build_zip(fr)
-        if self.src_list.size() == 0 and self.last_dropped:
-            for p in self.last_dropped:
-                self.src_list.insert("end", p)
-                self.sources.append(p)
-            self._refresh_src()
+    def open_settings(self):
+        win, fr = self._new_dialog("设置 · 小白解压", 560, 260)
+
+        ttk.Label(fr, text="关闭窗口时", font=(UI_FONT, 11, "bold")).pack(anchor="w")
+        self.s_close_tray = tk.BooleanVar(value=bool(self.close_to_tray))
+        ttk.Checkbutton(fr, text="缩到右下角托盘", variable=self.s_close_tray).pack(anchor="w", pady=(6, 16))
+
+        ttk.Label(fr, text="桌面快捷方式", font=(UI_FONT, 11, "bold")).pack(anchor="w")
+        row = ttk.Frame(fr)
+        row.pack(fill="x", pady=(6, 4))
+        self._rb(row, "创建桌面快捷方式", self._gui_create_shortcut,
+                 height=30).pack(side="left")
+        self.shortcut_msg = ttk.Label(row, text="", foreground=self.P["sub"])
+        self.shortcut_msg.pack(side="left", padx=10)
+
+        btns = ttk.Frame(fr)
+        btns.pack(fill="x", side="bottom")
+
+        def save():
+            self.close_to_tray = bool(self.s_close_tray.get())
+            self._set_setting("close_to_tray", self.close_to_tray)
+            self.log("设置已保存：关闭窗口时" + ("缩到托盘" if self.close_to_tray else "直接退出"))
+            win.destroy()
+
+        self._rb(btns, "保存", save, "primary", height=32).pack(side="right")
+        self._rb(btns, "取消", win.destroy, height=32).pack(side="right", padx=8)
+
+    def _gui_create_shortcut(self):
+        ok, info = self.create_desktop_shortcut()
+        if ok:
+            self.shortcut_msg.configure(text="已创建", foreground="#1e8449")
+            self.log(f"桌面快捷方式已创建：{info}")
+        else:
+            self.shortcut_msg.configure(text="创建失败", foreground="#c0392b")
+            self.log(f"桌面快捷方式创建失败：{info}")
 
     def open_pwd_book(self):
         win = getattr(self, "_pwd_win", None)
@@ -1364,7 +2572,7 @@ class App:
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v1.8.2（单页 + 暗色模式）"),
+            ("版本", "v2.8.0（解压 / 压缩 / 密码本 / 壁纸包）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),
@@ -1377,20 +2585,17 @@ class App:
             ttk.Label(grid, text=k + "：", width=10, foreground=self.P["sub"]).grid(row=i, column=0, sticky="w", pady=3)
             ttk.Label(grid, text=v).grid(row=i, column=1, sticky="w", pady=3)
 
-        ttk.Label(fr, text="为什么做", font=(UI_FONT, 11, "bold")).pack(anchor="w", pady=(16, 4))
-        txt = ("Bandizip 免费版密码本只能存一个密码，多密码要付费。\n"
-               "我觉得为这一个功能付费没必要，于是自己手搓了一个。\n"
-               "人总是会在某个瞬间，明白自己生来是为什么而存在。\n"
-               "于是我想到了那些不会解压缩的小白——他们不会解压，也不会压缩。\n"
-               "所以把它做成傻瓜式工具：多层嵌套、后缀自动纠正、单击解压，能少点一步就少点一步。\n"
-               "用法：把压缩包拖进窗口，点「全解」；只想解一部分就双击勾选再点「解压选中」；要打包就点「压缩」。")
-        ttk.Label(fr, text=txt, justify="left", wraplength=480).pack(anchor="w")
+        ttk.Label(fr, text="解压 / 压缩 / 密码本，内置 7-Zip，支持多层嵌套和 Wallpaper 壁纸包。\n"
+                           "有解不开、但你确定是压缩包的文件，或者需要我帮你解开的，\n"
+                           "直接进群或发在 GitHub Issues 找我。",
+                  justify="left", wraplength=480).pack(anchor="w", pady=(16, 0))
 
         btns = ttk.Frame(fr)
         btns.pack(fill="x", side="bottom", pady=(16, 0))
-        ttk.Button(btns, text="打开 GitHub 页面", command=self._open_repo).pack(side="left")
-        ttk.Button(btns, text="复制 QQ 群号", command=lambda: self._copy_text("908745038")).pack(side="left", padx=8)
-        ttk.Button(btns, text="关闭", command=win.destroy).pack(side="right")
+        self._rb(btns, "打开 GitHub 页面", self._open_repo, height=30).pack(side="left")
+        self._rb(btns, "复制 QQ 群号", lambda: self._copy_text("908745038"),
+                 height=30).pack(side="left", padx=8)
+        self._rb(btns, "关闭", win.destroy, height=32).pack(side="right")
 
     def _open_repo(self):
         try:

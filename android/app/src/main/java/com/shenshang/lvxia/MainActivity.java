@@ -96,6 +96,8 @@ public class MainActivity extends Activity {
     private String compFormat = "7z";
     private int compLevel = 3;
     private long compVolume = 0;
+    private int compVolCount = 0;      // >0 表示按「分成几份」分卷
+    private int compLayers = 1;        // 嵌套压缩层数，1 = 普通压缩
     private AlertDialog compDialog;
     private TextView compSrcView;
     private EditText compNameInput;
@@ -257,7 +259,7 @@ public class MainActivity extends Activity {
         title.setTextColor(UiKit.TEXT);
         titles.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("解压 · 压缩　　手机版 v2.7.1");
+        sub.setText("解压 · 压缩　　手机版 v" + BuildConfig.VERSION_NAME);
         sub.setTextSize(12);
         sub.setTextColor(UiKit.TEXT_SUB);
         sub.setPadding(0, UiKit.dp(this, 2), 0, 0);
@@ -309,7 +311,7 @@ public class MainActivity extends Activity {
 
         TextView hint = new TextView(this);
         hint.setText("支持 zip / 7z / rar / tar / gz / bz2 / xz / lz4 / zstd / iso / cab\n"
-                + "压缩 7z / zip · 三档 · 分卷 · 密码　｜　QQ/微信「用其他应用打开」也能直接选它");
+                + "压缩 7z / zip · 三档 · 分卷 · 嵌套 · 密码　｜　QQ/微信「用其他应用打开」也能直接选它");
         hint.setTextSize(11);
         hint.setTextColor(0xFF8A919C);
         hint.setLineSpacing(UiKit.dp(this, 3), 1.1f);
@@ -590,7 +592,7 @@ public class MainActivity extends Activity {
 
     // ============================================================ 压缩
 
-    private LinearLayout compFmtRow, compLvlRow, compVolRow;
+    private LinearLayout compFmtRow, compLvlRow, compVolRow, compLayerRow;
 
     private TextView chip(String text, boolean on) {
         TextView tv = new TextView(this);
@@ -641,7 +643,7 @@ public class MainActivity extends Activity {
         box.addView(title);
 
         TextView subT = new TextView(this);
-        subT.setText("跟电脑版一样：三档压缩 · 分卷 · 7z 密码");
+        subT.setText("跟电脑版一样：三档压缩 · 分卷（按大小/按数量）· 嵌套层数 · 7z 密码");
         subT.setTextSize(11);
         subT.setTextColor(UiKit.TEXT_SUB);
         subT.setPadding(0, UiKit.dp(this, 3), 0, UiKit.dp(this, 12));
@@ -687,6 +689,10 @@ public class MainActivity extends Activity {
         box.addView(labelWithTop("分卷"));
         compVolRow = new LinearLayout(this);
         box.addView(compVolRow);
+
+        box.addView(labelWithTop("嵌套层数"));
+        compLayerRow = new LinearLayout(this);
+        box.addView(compLayerRow);
 
         box.addView(labelWithTop("密码（可选，只有 7Z 支持）"));
         compPwdInput = new EditText(this);
@@ -752,14 +758,29 @@ public class MainActivity extends Activity {
             fillChips(compVolRow,
                     new String[]{"不分卷", "100MB", "500MB", "1GB", "10GB"},
                     new String[]{"0", "104857600", "524288000", "1073741824", "10737418240"},
-                    String.valueOf(compVolume),
-                    v -> { compVolume = Long.parseLong(v); refreshCompChips(); });
-            boolean custom = compVolume > 0 && !isPresetVolume(compVolume);
+                    compVolCount > 0 ? "" : String.valueOf(compVolume),
+                    v -> { compVolume = Long.parseLong(v); compVolCount = 0; refreshCompChips(); });
+            boolean custom = compVolCount == 0 && compVolume > 0 && !isPresetVolume(compVolume);
             TextView customChip = chip(custom ? "自定义 " + Util.size(compVolume) : "自定义…", custom);
             customChip.setOnClickListener(v -> showCustomVolumeDialog());
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             compVolRow.addView(customChip, lp);
+            // 按「分成几份」分卷：总数/份数 就是每卷大小
+            TextView countChip = chip(compVolCount > 0 ? "分 " + compVolCount + " 份" : "按数量…",
+                    compVolCount > 0);
+            countChip.setOnClickListener(v -> showVolumeCountDialog());
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp2.leftMargin = UiKit.dp(this, 6);
+            compVolRow.addView(countChip, lp2);
+        }
+        if (compLayerRow != null) {
+            fillChips(compLayerRow,
+                    new String[]{"1 层", "2 层", "3 层", "5 层"},
+                    new String[]{"1", "2", "3", "5"},
+                    String.valueOf(compLayers),
+                    v -> { compLayers = Integer.parseInt(v); refreshCompChips(); });
         }
     }
 
@@ -816,11 +837,60 @@ public class MainActivity extends Activity {
                 if (bytes < 1024L * 1024L) { toast("最小 1MB"); return; }
                 if (bytes > 1024L * 1024L * 1024L * 1024L) { toast("分卷太大了"); return; }
                 compVolume = bytes;
+                compVolCount = 0;
                 dialog.dismiss();
                 refreshCompChips();
             } catch (Exception e) {
                 toast("请输入数字，例如 200 或 1.5");
             }
+        }));
+        dialog.show();
+    }
+
+    /** 按数量分卷：填几份，每卷 = 原始总量 / 份数 */
+    private void showVolumeCountDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = UiKit.dp(this, 18);
+        box.setPadding(p, UiKit.dp(this, 8), p, 0);
+
+        TextView hint = new TextView(this);
+        hint.setText("分成几份？每卷大小 = 总量 ÷ 份数，压缩后体积变小，实际卷数可能少一点。");
+        hint.setTextSize(12);
+        hint.setTextColor(UiKit.TEXT_SUB);
+        hint.setPadding(0, 0, 0, UiKit.dp(this, 8));
+        box.addView(hint);
+
+        EditText count = new EditText(this);
+        count.setHint("份数，比如 3");
+        count.setSingleLine(true);
+        count.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        count.setText(String.valueOf(compVolCount > 0 ? compVolCount : 3));
+        count.setTextSize(14);
+        box.addView(count);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("按数量分卷")
+                .setView(box)
+                .setPositiveButton("确定", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            int n;
+            try {
+                n = Integer.parseInt(count.getText().toString().trim());
+            } catch (Exception e) {
+                toast("请填整数"); return;
+            }
+            if (n < 2 || n > 99) { toast("份数填 2 到 99"); return; }
+            long total = 0;
+            for (CompressEngine.Item it : compItems) if (it.size > 0) total += it.size;
+            if (total <= 0) { toast("先添加内容，总量还不知道"); return; }
+            long per = Math.max(1048576L, total / n);
+            compVolCount = n;
+            compVolume = per;
+            dialog.dismiss();
+            refreshCompChips();
         }));
         dialog.show();
     }
@@ -874,15 +944,19 @@ public class MainActivity extends Activity {
         final String base = name;
         final String fmt = compFormat;
         final int lv = compLevel;
-        final long vol = compVolume;
+        final long vol = (compVolCount > 0 && compLayers > 1) ? 0 : compVolume;
         final String pw = pwd;
+        final int layers = compLayers;
+        if (layers > 1 && compVolume > 0) {
+            toast("嵌套压缩要整包再套一层，分卷已关掉");
+        }
         final List<CompressEngine.Item> items = new ArrayList<>(compItems);
         if (compDialog != null) compDialog.dismiss();
-        startCompress(base, fmt, lv, vol, pw, items);
+        startCompress(base, fmt, lv, (layers > 1 ? 0 : vol), pw, items, layers);
     }
 
     private void startCompress(String base, String fmt, int lv, long vol, String pwd,
-                               List<CompressEngine.Item> items) {
+                               List<CompressEngine.Item> items, int layers) {
         if (worker != null && worker.isAlive()) {
             cancelled = true;
             try { worker.join(1200); } catch (InterruptedException ignored) { }
@@ -928,8 +1002,30 @@ public class MainActivity extends Activity {
                 public boolean isCancelled() { return cancelled; }
             };
 
-            CompressEngine.Result r = CompressEngine.compress(MainActivity.this, o, items, cb);
-            post(() -> finishCompress(r, base, fmt, outDir, System.currentTimeMillis() - t0));
+            CompressEngine.Result fin = CompressEngine.compress(MainActivity.this, o, items, cb);
+            // 嵌套压缩：把压好的包再套一层，中间层压完就删，只留最外层
+            for (int L = 2; L <= layers && fin.code == CompressEngine.OK && !cancelled; L++) {
+                if (fin.outFiles.isEmpty()) break;
+                final File src = fin.outFiles.get(0);
+                final int curL = L;
+                post(() -> appendLog("第 " + curL + " 层：把 " + src.getName() + " 再压一层"));
+                List<CompressEngine.Item> one = new ArrayList<>();
+                one.add(new CompressEngine.Item(src.getName(), src.length(),
+                        () -> new java.io.FileInputStream(src)));
+                CompressEngine.Options o2 = new CompressEngine.Options();
+                o2.format = fmt;
+                o2.level = lv;
+                o2.volumeBytes = 0;          // 嵌套时强制不分卷
+                o2.password = pwd;
+                o2.outDir = outDir;
+                o2.baseName = base + "_层" + L;
+                CompressEngine.Result r2 = CompressEngine.compress(MainActivity.this, o2, one, cb);
+                if (r2.code != CompressEngine.OK) break;
+                src.delete();
+                fin = r2;
+            }
+            final CompressEngine.Result done = fin;
+            post(() -> finishCompress(done, base, fmt, outDir, System.currentTimeMillis() - t0));
         }, "lvxia-zip");
         worker.start();
     }
@@ -1132,16 +1228,29 @@ public class MainActivity extends Activity {
 
     private ArchiveEngine.Info probeRobust(ArchiveEngine.Source src, List<String> pwds, String name)
             throws Exception {
-        boolean is7z = name.toLowerCase(Locale.US).endsWith(".7z") || Util.isSplitFirst(name);
+        String lower = name == null ? "" : name.toLowerCase(Locale.US);
+        boolean is7z = lower.endsWith(".7z") || Util.isSplitFirst(name);
+        boolean isTarGz = lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
         ArchiveEngine.Info info;
         try {
             info = ArchiveEngine.probe(src, pwds);
         } catch (Throwable t) {
-            if (!is7z) throw t;
+            if (!is7z && !isTarGz) throw t;
             info = null;
-            post(() -> appendLog("没读到包头（" + t.getMessage() + "），.7z 交给 Java 引擎自己判断"));
+            post(() -> appendLog("没读到包头（" + t.getMessage() + "），交给 Java 引擎自己判断"));
         }
         if (info != null && info.code == ArchiveEngine.OK) return info;
+        if (isTarGz && (info == null || info.code != ArchiveEngine.ERR_PASSWORD)) {
+            // libarchive 探测中文 tar.gz 时会在 pathname 转 locale 这一步就报错，
+            // 但解压引擎本身能按 UTF-8 读，所以这里放行，让 TarGzEngine 去解。
+            post(() -> appendLog("tar.gz 探测被中文路径挡住，交给 Java tar.gz 引擎"));
+            ArchiveEngine.Info fresh = new ArchiveEngine.Info();
+            fresh.code = ArchiveEngine.OK;
+            fresh.entries = 0;
+            fresh.bytes = 0;
+            fresh.encrypted = false;
+            return fresh;
+        }
         if (!is7z) return info;
         post(() -> appendLog("探测结果不确定，.7z 交给 Java 引擎自己判断"));
         ArchiveEngine.Info fresh = new ArchiveEngine.Info();
@@ -2567,7 +2676,7 @@ public class MainActivity extends Activity {
         box.setPadding(p, p, p, p);
 
         TextView name = new TextView(this);
-        name.setText("小白解压 · 手机版 v2.7.1");
+        name.setText("小白解压 · 手机版 v" + BuildConfig.VERSION_NAME);
         name.setTextSize(17);
         name.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         name.setTextColor(UiKit.TEXT);
