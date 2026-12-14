@@ -4,7 +4,7 @@
 > **源码开放，但禁止商用**（PolyForm Noncommercial License 1.0.0）。
 > 制作者：**神殇**　反馈与建议：**QQ 群 908745038**
 >
-> 当前版本：电脑版 **v1.8.2** / 安卓版 **v2.7.2** / Linux **v1.8.2**
+> 当前版本：电脑版 **v2.8.0** / 安卓版 **v2.8.0** / Linux **v2.8.0**
 
 ## 下载（按设备选）
 
@@ -12,17 +12,17 @@
 
 | 你的设备 | 下载这个文件 |
 | --- | --- |
-| Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.1/XiaoBaiJieya-Windows-10-11-x64.exe)** |
+| Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Windows-10-11-x64.exe)** |
 | Windows 7（64 位） | **[XiaoBaiJieya-Windows-7-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-7-x64.exe)** |
-| Linux（64 位） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.1/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
-| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.2/XiaoBaiJieya-Android.apk)** |
-| Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.1/XiaoBaiJieya-Manual-Windows.txt) |
-| 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.2/XiaoBaiJieya-Manual-Android.txt) |
-| 安卓测试报告 | [XiaoBaiJieya-TestReport-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.2/XiaoBaiJieya-TestReport-Android.txt) |
-| 安卓文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.7.2/SHA256SUMS.txt) |
+| Linux（64 位） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
+| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Android.apk)** |
+| Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Manual-Windows.txt) |
+| 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Manual-Android.txt) |
+| 安卓测试报告 | [XiaoBaiJieya-TestReport-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-TestReport-Android.txt) |
+| 安卓文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/SHA256SUMS.txt) |
 
 - **Windows 版**：单文件 exe，7-Zip 已内置，下载后双击就能用，不用另装任何东西。
-- **安卓版**：测试签名，安装前先卸载旧版本；v2.7.2 可直接覆盖 2.7.0 / 2.7.1。
+- **安卓版**：测试签名，与旧版同证书，可直接覆盖升级。
 - **Linux 版**：在 Ubuntu 22.04 x86_64 实机构建，内置静态 7zz。解压后运行 `XiaoBaiJieya-Linux-x86_64`；如果没有执行权限，先在终端执行 `chmod +x XiaoBaiJieya-Linux-x86_64`。其他发行版可能需要补 glibc/Tk 依赖。
 
 ## 为什么做
@@ -37,19 +37,20 @@
 
 ## 它是什么
 
-- **电脑版**：单页界面。拖一个包进来，底下就三个大按钮：`全解` / `解压选中` / `压缩`。可切暗色模式。
-- **手机版**：点「选择压缩包」，或从 QQ / 微信 / 浏览器里「用其他应用打开」直接选它；同样支持压缩、分卷、密码本。
-- 三端功能对齐：解压、递归剥壳、密码本轮询、7z/zip 压缩、三档压缩、分卷、加密。
+- **电脑版**：左右分栏。左列「选择压缩包」+ 包名 + 解压到 + 两个勾选，底部「全部解压」/「解压选中」；右列直接看包内目录树（子文件夹按层级缩进）。底部通栏三行进度：当前压缩包 → 嵌套层数 → 总进度。可切暗色模式。
+- **手机版**：点「选择压缩包」，或从 QQ / 微信 / 浏览器里「用其他应用打开」直接选它；同样支持压缩、分卷（按大小 / 按数量）、嵌套层数、密码本。
+- 三端功能对齐：解压、递归剥壳、密码本轮询、7z/zip 压缩、三档压缩、分卷、加密、批量。
 
 ## 怎么用
 
 ### 电脑版
 
 1. 打开 `XiaoBaiJieya-Windows-10-11-x64.exe`（Win7 用 `XiaoBaiJieya-Windows-7-x64.exe`）。单文件，7-Zip 引擎已内置，不用另装。
-2. 把压缩包拖进窗口（也可以点「选择压缩包」，或把文件拖到 exe 图标上）。
-3. 想整包解开就点 **全解**；只想解一部分，就在列表里双击勾选，再点 **解压选中**。
-4. 要打包就点 **压缩**：添加文件/文件夹 → 选 7z 或 zip → 选档位、是否分卷、密码 → 开始。
+2. 点左上「选择压缩包」，或直接把包拖进窗口（拖到 exe 图标上也行）。一次拖多个 = 批量解压。
+3. 想整包解开就点底部 **全部解压**；只想解一部分，就在右侧树里勾选，再点 **解压选中**。
+4. 要打包就点 **压缩**：添加文件 / 文件夹 → 选 7z 或 zip → 选档位 → 分卷（不分卷 / 按大小 / 按数量）→ 密码（可从密码本里选）→ 输出位置 → 嵌套层数 → 开始。
 5. 结果默认落在 `Download/小白解压/`（或源文件旁，取决于入口）。
+6. 正在解压或压缩时又拖进新文件，会自动再开一个窗口干活，不打断手头任务。
 
 ### 手机版
 
@@ -76,9 +77,10 @@ chmod +x XiaoBaiJieya-Linux-x86_64
 - 分卷：`xxx.7z.001` 这类，指定第一卷即整组解；缺卷会指出缺哪一卷
 - **伪装识别**：后缀被改坏也认——先按原样试，再读文件头判真实格式，仍不行就复制临时副本改名再试（原文件不动）
 - **递归解到底**：解出来的还是压缩包就继续拆，最多 5 层，中间包解完即删
-- 包内目录树，可只勾一个文件夹/文件解压
-- 双进度条：总进度 + 当前文件
-- 批量：一次多选/多拖，各自解到源文件旁的同名文件夹
+- 包内目录树，可只勾一个文件夹/文件解压；子文件夹按层级缩进
+- 三行进度：当前压缩包 / 嵌套层数 / 总进度。总进度按层递进（第 1 层到 50%，第 2 层到 66%，第 3 层到 75%），不会每层都从 0 开始
+- 批量：一次多选/多拖，各自解到源文件旁的同名文件夹，总进度按包数分段
+- **壁纸包**：`.pkg`（Wallpaper Engine 的 scene.pkg）自动识别，能直接列出并解出里面的图片和配置
 
 ### 密码本
 
@@ -92,13 +94,16 @@ chmod +x XiaoBaiJieya-Linux-x86_64
 - 格式：7z / zip（**不支持创建 rar**，7-Zip 本身没有这个能力）
 - 三档：仅储存 / 快速压缩 / 极限压缩
 - 线程：自动 `n-1`
-- 分卷：100MB / 500MB / 1GB / 4GB / 10GB
-- 可选密码（7z 同时加密文件名 `-mhe=on`）
+- 分卷两种模式：**按大小**（自己填数字 + 选 KB/MB/GB）或 **按数量**（填分几份，自动均分）
+- 嵌套压缩：填层数，压完再套一层，中间层自动删，只留最外层（套层时分卷自动关掉）
+- 可选密码（7z 同时加密文件名 `-mhe=on`），密码框右侧可从密码本里挑一条
+- 可选生成校验文件（`.sha256` + `拖我校验.bat`）
 
-### 界面（v1.8）
+### 界面（v2.8）
 
-- 电脑版：单页 + 底部三个大按钮；右上角一键切换浅色 / 暗色，选择会记住
-- 手机版：品牌头、卡片式布局、更大的主按钮；「关于」里写明了制作者、反馈与建议群和仓库地址
+- 电脑版：左右分栏 + 底部通栏进度；暗色为默认，浅色 / 暗色一键切，选择会记住
+- 按钮圆角由 PIL 超采样绘制，不是截图贴图；主色暗色 `#4DA3FF`、浅色 `#0F6CBD`
+- 手机版：品牌头、卡片式布局、「关于」里写明制作者、反馈群和仓库地址
 
 ## 目录结构
 
@@ -110,6 +115,7 @@ chmod +x XiaoBaiJieya-Linux-x86_64
 │  ├─ ui.py           单页界面 / 暗色模式
 │  ├─ core.py         7-Zip 封装：列表、解压、压缩、密码本
 │  ├─ treeutil.py     目录树与解压项计算
+│  ├─ wepkg.py        Wallpaper Engine 壁纸包（PKGV / scene.pkg）解析
 │  ├─ test_*.py       自动化测试
 │  ├─ build.bat       Win10/11 打包（Python 3.13）
 │  ├─ build-win7.bat  Win7 打包（Python 3.9 + PyInstaller 5.13.2）
