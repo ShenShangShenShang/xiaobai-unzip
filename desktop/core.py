@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from typing import Optional, List, Dict
 
@@ -482,6 +483,82 @@ class SevenZip:
             return OK, err
         return parse_7z_body(err), err
 
+    # ---------- 校验：解压产物与包内清单是否一致 ----------
+    @staticmethod
+    def crc32_file(path: str) -> Optional[int]:
+        """算文件的 CRC32；读不动返回 None。"""
+        crc = 0
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    buf = f.read(1024 * 1024)
+                    if not buf:
+                        break
+                    crc = zlib.crc32(buf, crc)
+        except Exception:
+            return None
+        return crc & 0xFFFFFFFF
+
+    def verify_extracted(self, archive: str, base_dir: str, items=None,
+                         password: str = "", progress=None) -> (bool, str):
+        """解压后校验：按包内清单逐条比对落盘文件的「大小 + CRC32」。
+        items 为 None 表示整包校验，否则只校验这些条目路径（前缀匹配）。
+        返回 (是否全部通过, 汇总文本)。
+        """
+        code, ents, err = self.list_entries(archive, password)
+        if code != OK or not ents:
+            return False, "读不到包内清单，无法校验：" + (err or "")[-160:]
+        sel = None
+        if items:
+            sel = [str(i).replace("\\", "/").strip("/") for i in items]
+        ok_n = bad_n = nocrc_n = 0
+        problems = []
+        for e in ents:
+            if e.is_dir:
+                continue
+            p = e.path.replace("\\", "/")
+            if sel and not any(p == s or p.startswith(s + "/") for s in sel):
+                continue
+            local = os.path.join(base_dir, *[seg for seg in p.split("/") if seg])
+            if not os.path.isfile(local):
+                bad_n += 1
+                problems.append(f"{p}  缺失")
+                continue
+            try:
+                sz = os.path.getsize(local)
+            except Exception:
+                bad_n += 1
+                problems.append(f"{p}  读不到")
+                continue
+            if e.size and sz != e.size:
+                bad_n += 1
+                problems.append(f"{p}  大小不符 {sz}/{e.size}")
+                continue
+            if e.crc:
+                got = self.crc32_file(local)
+                if got is None:
+                    bad_n += 1
+                    problems.append(f"{p}  读取失败")
+                    continue
+                if f"{got:08X}" != e.crc.strip().upper():
+                    bad_n += 1
+                    problems.append(f"{p}  CRC 不符 {got:08X}/{e.crc}")
+                    continue
+            else:
+                nocrc_n += 1
+            ok_n += 1
+            if progress:
+                progress(ok_n + bad_n, p)
+        total = ok_n + bad_n
+        head = f"校验 {total} 个文件：通过 {ok_n}，失败 {bad_n}"
+        if nocrc_n:
+            head += f"（其中 {nocrc_n} 个包内没记 CRC，只比了大小）"
+        if problems:
+            head += "\n" + "\n".join(problems[:20])
+            if len(problems) > 20:
+                head += f"\n…另有 {len(problems) - 20} 条未列出"
+        return (bad_n == 0), head
+
     # ---------- 浏览 + 选择性解压 ----------
     def verify_password(self, archive: str, password: str, probe: str,
                         limit: int = 4096) -> bool:
@@ -563,6 +640,16 @@ class SevenZip:
         missing = self.check_volumes(archive)
         if missing:
             return ERR_MISSING_VOL, f"分卷不全，少了这一卷：{missing}"
+        # 记下解压前的状态：失败时把本次留下的残缺文件清掉，不留垃圾
+        snap = _snapshot_dir(out_dir)
+        expected = None
+        try:
+            _c, _ents, _e = self.list_entries(archive, password)
+            if _c == OK:
+                expected = {(e.path or "").replace("\\", "/").lstrip("./"): int(e.size or 0)
+                            for e in _ents if not e.is_dir}
+        except Exception:
+            expected = None
         args = ["x", "-aoa", "-bsp1", "-sccUTF-8", f"-o{out_dir}", f"-p{password}", "--", archive]
         if items:
             args += items
@@ -574,6 +661,9 @@ class SevenZip:
                 except Exception:
                     pass
             return OK, err
+        removed = _rollback_partials(out_dir, snap, expected)
+        if removed:
+            err = (err or "") + f"\n（已清理 {len(removed)} 个没解完整的残留文件）"
         return parse_7z_body(err), err
 
     def extract_with_passwords(self, archive: str, out_dir: str, passwords: List[str],
@@ -837,6 +927,69 @@ def split_volume(name: str):
     return None
 
 
+def first_volume(path: str) -> Optional[str]:
+    """分卷组里任意一卷 → 第一卷的路径。不是分卷、或找不到第一卷时返回 None。"""
+    d = os.path.dirname(os.path.abspath(path))
+    base = os.path.basename(path)
+    vol = split_volume(base)
+    if not vol:
+        return None
+    stem = vol[0]
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return None
+    best = None
+    for f in names:
+        v = split_volume(f)
+        if not v or v[0] != stem:
+            continue
+        if v[2]:
+            return os.path.join(d, f)
+        if v[1] is not None and (best is None or v[1] < best[0]):
+            best = (v[1], f)
+    if best:
+        return os.path.join(d, best[1])
+    # .r00 / .z00 这种老式分卷，第一卷是同名的 .rar / .zip
+    for cand in (stem + ".rar", stem + ".zip", stem + ".7z"):
+        p = os.path.join(d, cand)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+PWD_HINT_RE = re.compile(r"(?:解压|压缩)?(?:密码|口令|提取码|解压码)\s*[:：=]\s*([^\s，,。;；、|]+)")
+
+
+def scan_password_hints(folder: str, limit: int = 20) -> List[str]:
+    """从同目录的说明文件里找「解压码：xxx」这类提示，当作候选密码试试。
+    很多整合包把密码写在旁边的 txt 里，这样就不用人工输入。"""
+    out: List[str] = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    for n in names:
+        if len(out) >= limit:
+            break
+        low = n.lower()
+        if not low.endswith((".txt", ".nfo", ".md", ".ini", ".log", ".url", ".htm", ".html", ".bat")):
+            continue
+        p = os.path.join(folder, n)
+        try:
+            if not os.path.isfile(p) or os.path.getsize(p) > 4 * 1024 * 1024:
+                continue
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+        except OSError:
+            continue
+        for m in PWD_HINT_RE.finditer(txt):
+            v = m.group(1).strip().strip('"\u2018\u2019\'`\u3002\uff0e')
+            if v and 0 < len(v) <= 64 and v not in out:
+                out.append(v)
+    return out
+
+
 def out_dir_for(archive: str) -> str:
     """递归解压时这个包该解到哪：同目录、去掉分卷号和后缀的同名文件夹"""
     d = os.path.dirname(os.path.abspath(archive))
@@ -864,25 +1017,93 @@ NOT_ARCHIVE_EXTS = (
 )
 
 
-def find_archives_in(dirpath: str, skip: Optional[set] = None) -> List[str]:
-    """扫描目录（含子目录），返回所有能独立打开的压缩包入口。
-    按文件头判断，不看后缀；分卷只保留第一卷。"""
-    found: List[str] = []
-    if not os.path.isdir(dirpath):
-        return found
-    for root_, _dirs, files in os.walk(dirpath):
-        for f in files:
-            p = os.path.join(root_, f)
-            ap = os.path.abspath(p)
-            if skip and ap in skip:
+def _snapshot_dir(root: str, cap: int = 200000) -> Optional[Dict[str, int]]:
+    """记下目录里现有文件（路径 → 大小）。文件太多就返回 None，放弃回滚。"""
+    snap: Dict[str, int] = {}
+    try:
+        for r_, _d, fs in os.walk(root):
+            for f in fs:
+                p = os.path.join(r_, f)
+                try:
+                    snap[p] = os.path.getsize(p)
+                except OSError:
+                    snap[p] = -1
+                if len(snap) > cap:
+                    return None
+    except Exception:
+        return None
+    return snap
+
+
+def _rollback_partials(root: str, snap: Dict[str, int], expected: Optional[Dict[str, int]]) -> List[str]:
+    """解压失败后，把本次新产生、但明显不完整（0 字节，或大小与包内清单不符）的文件删掉。
+    原来就在的文件一律不碰。"""
+    removed: List[str] = []
+    if snap is None:
+        return removed
+    for r_, _d, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(r_, f)
+            if p in snap:
                 continue
-            if f.lower().endswith(NOT_ARCHIVE_EXTS):
-                continue  # 披着 zip 皮的普通数据文件，不拆
-            vol = split_volume(f)
-            if vol and not vol[2]:
-                continue  # 非第一卷，跟着第一卷走
-            if sniff_format(p):
-                found.append(p)
+            try:
+                got = os.path.getsize(p)
+            except OSError:
+                continue
+            want = None
+            if expected:
+                rel = os.path.relpath(p, root).replace("\\", "/")
+                want = expected.get(rel)
+            if want is not None:
+                if got == want:
+                    continue      # 这个文件是完整的，留着
+            elif got > 0:
+                continue          # 不知道预期大小，只敢删 0 字节的
+            try:
+                os.remove(p)
+                removed.append(p)
+            except OSError:
+                pass
+    # 顺手收掉这次建出来的空文件夹
+    for r_, _d, fs in os.walk(root, topdown=False):
+        if os.path.abspath(r_) == os.path.abspath(root):
+            continue
+        try:
+            if not os.listdir(r_):
+                os.rmdir(r_)
+        except OSError:
+            pass
+    return removed
+
+
+def find_archives_in(dirpath: str, skip: Optional[set] = None,
+                     only_files: Optional[set] = None) -> List[str]:
+    """扫描目录（含子目录），返回所有能独立打开的压缩包入口。
+    按文件头判断，不看后缀；分卷只保留第一卷。
+    only_files 给了就只判断这些文件（整目录 walk + 逐个嗅探很慢，
+    嵌套解压时只关心这一层新解出来的东西）。"""
+    found: List[str] = []
+    if only_files is not None:
+        cand = list(only_files)
+    elif os.path.isdir(dirpath):
+        cand = []
+        for root_, _dirs, files in os.walk(dirpath):
+            for f in files:
+                cand.append(os.path.join(root_, f))
+    else:
+        return found
+    for p in cand:
+        ap = os.path.abspath(p)
+        if skip and ap in skip:
+            continue
+        f = os.path.basename(p)
+        if f.lower().endswith(NOT_ARCHIVE_EXTS):
+            continue  # 披着 zip 皮的普通数据文件，不拆
+        vol = split_volume(f)
+        if vol and not vol[2]:
+            continue  # 非第一卷，跟着第一卷走
+        if sniff_format(p):
+            found.append(p)
     return found
 
 
