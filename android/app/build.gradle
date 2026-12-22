@@ -14,13 +14,13 @@ android {
         applicationId "com.shenshang.lvxia"
         minSdk 21
         targetSdk 34
-        versionCode 22
-        versionName "2.8.0"
+        versionCode 24
+        versionName "2.10.2"
     }
 
     signingConfigs {
         release {
-            storeFile file('F:/Tools/开发工具/android-keys/test-release.jks')
+            storeFile file('F:/Tools/DevTools/android-keys/test-release.jks')
             storePassword 'test123456'
             keyAlias 'testrelease'
             keyPassword 'test123456'
@@ -82,5 +82,4 @@ dependencies {
 
 
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
-
 

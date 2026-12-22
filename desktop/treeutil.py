@@ -66,19 +66,20 @@ _STRIP_SUFS = (".001", ".002", ".003", ".7z", ".zip", ".rar", ".lz4", ".zst",
 _KNOWN_ARC = r"7z|zip|rar|tar|gz|gzip|bz2|xz|lzma|lz4|zst|zstd|cab|tgz"
 
 
-def default_out_dir(archive: str, entries=None) -> str:
+def default_out_dir(archive: str, entries=None, base_dir=None) -> str:
     """默认解压到哪。
 
     规则：
-      · 包里只有一个文件、没有目录 → 直接摊在源文件所在目录，不套文件夹
-      · 其余情况 → 同目录下按包名建文件夹
+      · 包里只有一个文件、没有目录 → 直接摊在默认输出目录里，不套文件夹
+      · 其余情况 → 默认输出目录下按包名建文件夹
+      · 没设 base_dir 时，默认输出目录就是压缩包所在目录（旧规则）
 
     后缀可能被改成任何模样（.zip删除、.rar.lz4，甚至整个删掉），
     所以「剥后缀」只是尽力美化；万一算出来的路径跟源文件重名，
     改成「原名_解压」，绝不覆盖。
     """
     ap = os.path.abspath(archive)
-    d = os.path.dirname(ap)
+    d = os.path.abspath(base_dir) if base_dir else os.path.dirname(ap)
     raw = os.path.basename(ap)
 
     # 单文件就直接放出来，不建文件夹
@@ -121,10 +122,11 @@ def default_out_dir(archive: str, entries=None) -> str:
     return out
 
 
-def suggest_out_file(first_source: str, fmt: str = "7z") -> str:
+def suggest_out_file(first_source: str, fmt: str = "7z", base_dir=None) -> str:
     base = os.path.basename(first_source.rstrip("\\/")) or "archive"
     for suf in (".7z", ".zip", ".rar"):
         if base.lower().endswith(suf):
             base = base[: -len(suf)]
             break
-    return os.path.join(os.path.dirname(os.path.abspath(first_source)), base + "." + fmt)
+    d = os.path.abspath(base_dir) if base_dir else os.path.dirname(os.path.abspath(first_source))
+    return os.path.join(d, base + "." + fmt)

@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -38,6 +39,28 @@ public final class ArchiveEngine {
     public static final int ERR_CANCELLED = 11;
 
     private static final int BLOCK = 1 << 16;
+
+    /**
+     * 7z / 7zzs 每试一个密码都要算一次 KDF 或起进程，上千条三位数全量轮询在手机上会慢到不可用。
+     * 慢引擎保留全部常规密码本，再补前 80 条热点简单密码；ZIP 走进程内 zip4j 校验，可以用完整池子。
+     */
+    static final int SLOW_PWD_LIMIT = 80;
+
+    static List<String> slowCandidates(List<String> pwds) {
+        if (pwds == null || pwds.size() <= SLOW_PWD_LIMIT) return pwds;
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        int simple = 0;
+        for (String p : pwds) {
+            if (p == null || p.isEmpty()) continue;
+            if (!PasswordBook.isSimplePassword(p)) {
+                out.add(p);
+            } else if (simple < SLOW_PWD_LIMIT) {
+                out.add(p);
+                simple++;
+            }
+        }
+        return new ArrayList<>(out);
+    }
 
     /** 这些看起来是压缩包，其实是文档/安装包，递归解压时必须跳过 */
     private static final String[] NOT_RECURSIVE = {
@@ -103,10 +126,12 @@ public final class ArchiveEngine {
         }
         if (pfd == null) throw new ArchiveException(Archive.ERRNO_FATAL, "打不开这个文件");
 
-        long a = Archive.readNew();
+        long a = 0;
         try {
+            a = Archive.readNew();
             Archive.readSupportFormatAll(a);
             Archive.readSupportFilterAll(a);
+
             // 密码必须在 open 之前注册：libarchive 规定 archive_read_add_passphrase
             // 只能在 ARCHIVE_STATE_NEW 阶段调用，open 之后状态变成 header 就会直接报错。
             if (pwd != null) {
@@ -114,7 +139,7 @@ public final class ArchiveEngine {
                     if (p == null || p.isEmpty()) continue;
                     try {
                         Archive.readAddPassphrase(a, p.getBytes(StandardCharsets.UTF_8));
-                    } catch (ArchiveException ignored) { }
+                    } catch (Throwable ignored) { }
                 }
             }
             Archive.readOpenFd(a, pfd.getFd(), BLOCK);
@@ -122,11 +147,15 @@ public final class ArchiveEngine {
             o.a = a;
             o.pfd = pfd;
             return o;
-        } catch (ArchiveException e) {
-            try { Archive.readClose(a); } catch (Exception ignored) { }
-            try { Archive.free(a); } catch (Exception ignored) { }
+        } catch (Throwable ex) {
+            if (a != 0) {
+                try { Archive.readClose(a); } catch (Throwable ignored) { }
+                try { Archive.free(a); } catch (Throwable ignored) { }
+            }
             try { pfd.close(); } catch (Exception ignored) { }
-            throw e;
+            if (ex instanceof ArchiveException) throw (ArchiveException) ex;
+            String m = ex.getMessage() == null ? ex.toString() : ex.getMessage();
+            throw new ArchiveException(Archive.ERRNO_FATAL, m);
         }
     }
 
@@ -134,6 +163,28 @@ public final class ArchiveEngine {
         try { Archive.readClose(o.a); } catch (Exception ignored) { }
         try { Archive.free(o.a); } catch (Exception ignored) { }
         try { o.pfd.close(); } catch (Exception ignored) { }
+    }
+
+    /**
+     * 取条目路径。部分 ZIP 由 Windows 工具生成时没有设置 UTF-8 标志位，
+     * libarchive 的 pathnameUtf8 会返回空串，导致所有中文条目被当成空路径跳过。
+     * 这里回退到原始字节：先按 UTF-8 解，出现替换字符再按 GBK 解。
+     */
+    private static String entryPath(long e) {
+        String name = null;
+        try { name = ArchiveEntry.pathnameUtf8(e); } catch (Throwable ignored) { }
+        if (name != null && !name.isEmpty() && !name.contains("\uFFFD")) return name;
+        try {
+            byte[] bytes = ArchiveEntry.pathname(e);
+            if (bytes != null && bytes.length > 0) {
+                String utf8 = new String(bytes, StandardCharsets.UTF_8);
+                if (!utf8.contains("\uFFFD")) return utf8;
+                String gbk = new String(bytes, Charset.forName("GBK"));
+                if (!gbk.contains("\uFFFD")) return gbk;
+                return utf8;
+            }
+        } catch (Throwable ignored) { }
+        return name == null ? "" : name;
     }
 
     // ---------------------------------------------------------------- 探测
@@ -224,14 +275,13 @@ public final class ArchiveEngine {
                 }
                 if (e == 0) break;
 
-                String raw = "";
-                try { raw = ArchiveEntry.pathnameUtf8(e); } catch (Throwable ignored) { }
-                if (raw == null) raw = "";
+                String raw = entryPath(e);
                 String safe = Util.safeName(raw);
                 long size = 0;
                 try { size = ArchiveEntry.size(e); } catch (Throwable ignored) { }
                 int ft = ArchiveEntry.AE_IFREG;
                 try { ft = ArchiveEntry.filetype(e); } catch (Throwable ignored) { }
+
 
                 if (safe.isEmpty()) {
                     try { Archive.readDataSkip(a); } catch (ArchiveException ignored) { }
@@ -375,44 +425,129 @@ public final class ArchiveEngine {
         }
     }
 
+    /** 只看文件头判断真实格式；伪装后缀 / 中文路径都能认。 */
+    public static String sniffPath(String path) {
+        if (path == null) return "other";
+        try (InputStream in = new FileInputStream(path)) {
+            byte[] b = new byte[8];
+            int n = in.read(b);
+            if (n >= 4 && b[0] == 'P' && b[1] == 'K'
+                    && ((b[2] == 3 && b[3] == 4) || (b[2] == 5 && b[3] == 6)
+                    || (b[2] == 7 && b[3] == 8))) return "zip";
+            if (n >= 6 && b[0] == 0x37 && b[1] == 0x7A && b[2] == (byte) 0xBC
+                    && b[3] == (byte) 0xAF && b[4] == 0x27 && b[5] == 0x1C) return "7z";
+            if (n >= 7 && b[0] == 'R' && b[1] == 'a' && b[2] == 'r' && b[3] == '!'
+                    && b[4] == 0x1A && b[5] == 0x07
+                    && (b[6] == 0x00 || (n >= 8 && b[6] == 0x01 && b[7] == 0x00))) return "rar";
+            if (n >= 2 && b[0] == 0x1F && b[1] == (byte) 0x8B) return "gzip";
+            if (n >= 3 && b[0] == 'B' && b[1] == 'Z' && b[2] == 'h') return "bzip2";
+            if (n >= 6 && b[0] == (byte) 0xFD && b[1] == '7' && b[2] == 'z'
+                    && b[3] == 'X' && b[4] == 'Z' && b[5] == 0x00) return "xz";
+            if (n >= 4 && b[0] == 0x28 && b[1] == (byte) 0xB5
+                    && b[2] == 0x2F && b[3] == (byte) 0xFD) return "zstd";
+            if (n >= 4 && b[0] == 0x04 && b[1] == 0x22
+                    && b[2] == 0x4D && b[3] == 0x18) return "lz4";
+            if (n >= 4 && b[0] == 'M' && b[1] == 'S' && b[2] == 'C' && b[3] == 'F') return "cab";
+        } catch (Throwable ignored) { }
+        return "other";
+    }
+
+    static int mapSevenZip(int code) {
+        switch (code) {
+            case SevenZip.OK: return OK;
+            case SevenZip.ERR_PASSWORD: return ERR_PASSWORD;
+            case SevenZip.ERR_CANCELLED: return ERR_CANCELLED;
+            case SevenZip.ERR_NOT_ARCHIVE: return ERR_NOT_ARCHIVE;
+            default: return ERR_OTHER;
+        }
+    }
+
+    private static int extractBySevenZip(android.content.Context ctx, String path, File outDir,
+                                         List<String> pwd, String displayName, Cb cb) {
+        if (!SevenZip.available(ctx)) return ERR_OTHER;
+        SevenZip.Result sr = SevenZip.extract(ctx, path, outDir, pwd, cb);
+        if (sr.code == SevenZip.OK) {
+            if (cb != null && !sr.matchedPassword.isEmpty()) cb.onMatchedPassword(sr.matchedPassword);
+            return OK;
+        }
+        if (cb != null) cb.onLog("内置 7-Zip 未解开（" + sr.message + "）");
+        return mapSevenZip(sr.code);
+    }
+
     private static int extractOneAutoInner(android.content.Context ctx, String path, String displayName,
                                            File outDir, List<String> pwd, Cb cb) {
         //noinspection ResultOfMethodCallIgnored
         outDir.mkdirs();
-        boolean is7z = displayName != null && displayName.toLowerCase(Locale.US).endsWith(".7z")
-                || path.toLowerCase(Locale.US).endsWith(".7z");
+        String fmt = sniffPath(path);
+        String lowerName = (displayName == null ? "" : displayName).toLowerCase(Locale.US);
+        String lowerPath = path == null ? "" : path.toLowerCase(Locale.US);
+
+        boolean is7z = "7z".equals(fmt)
+                || ("other".equals(fmt) && (lowerName.endsWith(".7z") || lowerPath.endsWith(".7z")));
+        boolean isRar = "rar".equals(fmt)
+                || ("other".equals(fmt) && (lowerName.endsWith(".rar") || lowerPath.endsWith(".rar")));
+        boolean isZip = "zip".equals(fmt)
+                || ("other".equals(fmt) && (lowerName.endsWith(".zip") || lowerPath.endsWith(".zip")));
+        boolean isTarGz = lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")
+                || lowerPath.endsWith(".tar.gz") || lowerPath.endsWith(".tgz");
+
+        // RAR / RAR5（尤其是加密 RAR5）：libarchive 的多密码回调在手机上不可靠，
+        // 直接交给官方 7-Zip 引擎；密码按常规密码本 + 热点简单密码逐个试，错了立刻退出。
+        if (isRar && SevenZip.available(ctx)) {
+            int rc = extractBySevenZip(ctx, path, outDir, slowCandidates(pwd), displayName, cb);
+            if (rc == OK || rc == ERR_CANCELLED || rc == ERR_PASSWORD) return rc;
+            if (cb != null) cb.onLog("7-Zip 没解开 RAR，换 libarchive 再试一次");
+        }
 
         if (is7z) {
-            JavaSevenZ.Result jr = JavaSevenZ.extract(path, outDir, pwd, cb);
+            List<String> slow = slowCandidates(pwd);
+            JavaSevenZ.Result jr = JavaSevenZ.extract(path, outDir, slow, cb);
             if (jr.code == JavaSevenZ.OK) {
                 if (cb != null && !jr.matchedPassword.isEmpty()) cb.onMatchedPassword(jr.matchedPassword);
                 return OK;
             }
             if (jr.code == JavaSevenZ.CANCELLED) return ERR_CANCELLED;
+            if (jr.code == JavaSevenZ.BAD_PASSWORD) return ERR_PASSWORD;
             if (SevenZip.available(ctx)) {
                 if (cb != null) cb.onLog("Java 引擎没解开（" + jr.message + "），换内置 7-Zip 再试一次");
-                SevenZip.Result sr = SevenZip.extract(ctx, path, outDir, pwd, cb);
-                if (sr.code == SevenZip.OK) {
-                    if (cb != null && !sr.matchedPassword.isEmpty()) cb.onMatchedPassword(sr.matchedPassword);
-                    return OK;
-                }
-                if (sr.code == SevenZip.ERR_CANCELLED) return ERR_CANCELLED;
-                if (sr.code == SevenZip.ERR_PASSWORD) return ERR_PASSWORD;
+                int rc = extractBySevenZip(ctx, path, outDir, slow, displayName, cb);
+                if (rc != ERR_OTHER) return rc;
             }
             return jr.code == JavaSevenZ.BAD_PASSWORD ? ERR_PASSWORD : ERR_OTHER;
         }
 
-        LayerResult lr = extractOne(new FileSource(new File(path)), outDir, pwd, cb);
-        if (lr.code == OK || lr.code == ERR_CANCELLED) return lr.code;
-        if (SevenZip.available(ctx)) {
-            if (cb != null) cb.onLog("libarchive 没解开（" + lr.message + "），换内置 7-Zip 再试一次");
-            SevenZip.Result sr = SevenZip.extract(ctx, path, outDir, pwd, cb);
-            if (sr.code == SevenZip.OK) {
-                if (cb != null && !sr.matchedPassword.isEmpty()) cb.onMatchedPassword(sr.matchedPassword);
+        if (isTarGz) {
+            LayerResult tr = TarGzEngine.extract(new File(path), outDir, cb);
+            if (tr.code == OK) {
+                if (cb != null) cb.onLog("tar.gz 引擎：" + tr.files + " 个文件，UTF-8 文件名已还原");
                 return OK;
             }
-            if (sr.code == SevenZip.ERR_CANCELLED) return ERR_CANCELLED;
-            if (sr.code == SevenZip.ERR_PASSWORD) return ERR_PASSWORD;
+            if (tr.code == ERR_CANCELLED) return ERR_CANCELLED;
+            if (cb != null) cb.onLog("Java tar.gz 没解开（" + tr.message + "），换 libarchive 再试");
+        }
+
+        if (isZip) {
+            LayerResult zr = ZipEngine.extract(new File(path), outDir, pwd, cb);
+            if (zr.code == OK) {
+                if (cb != null && !zr.matchedPassword.isEmpty()) cb.onMatchedPassword(zr.matchedPassword);
+                if (cb != null) cb.onLog("ZIP 引擎：" + zr.files + " 个文件，编码已自动识别");
+                return OK;
+            }
+            if (zr.code == ERR_CANCELLED) return ERR_CANCELLED;
+            // zip4j 已经用完整候选试完并确认密码都不对，别再让 libarchive/7-Zip 重试一遍
+            if (zr.code == ERR_PASSWORD) return ERR_PASSWORD;
+            if (cb != null) cb.onLog("Java ZIP 没解开（" + zr.message + "），换 libarchive 再试");
+        }
+
+        List<String> slow = slowCandidates(pwd);
+        LayerResult lr = extractOne(new FileSource(new File(path)), outDir, slow, cb);
+        if (lr.code == OK || lr.code == ERR_CANCELLED) return lr.code;
+        // 以前这里遇到 ERR_PASSWORD 且候选多就直接返回，导致 RAR 永远轮不到 7-Zip 兜底。
+        // 现在无论候选多少，都继续让内置 7-Zip 再试一次。
+        if (SevenZip.available(ctx)) {
+            if (cb != null) cb.onLog("libarchive 没解开（" + lr.message + "），换内置 7-Zip 再试一次");
+            int rc = extractBySevenZip(ctx, path, outDir, slow, displayName, cb);
+            if (rc != ERR_OTHER) return rc;
         }
         return lr.code;
     }
@@ -506,6 +641,7 @@ public final class ArchiveEngine {
         long[] c = SevenZip.countTree(root);
         res.files = (int) c[0];
         res.bytes = c[1];
+
         File[] afterKids = root.listFiles();
         if (afterKids != null) {
             for (File f : afterKids) {
@@ -623,3 +759,4 @@ public final class ArchiveEngine {
 
             }
 }
+

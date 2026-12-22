@@ -1,16 +1,23 @@
 package com.shenshang.lvxia;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
-import java.util.Date;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** 通用小工具 */
 public final class Util {
@@ -182,4 +189,203 @@ public final class Util {
         if (kids != null) for (File k : kids) sum += dirSize(k);
         return sum;
     }
+
+    /** 统计目录下文件数和总字节数。 */
+    public static long[] countTree(File dir) {
+        long files = 0, bytes = 0;
+        if (dir == null || !dir.exists()) return new long[]{0, 0};
+        if (dir.isFile()) return new long[]{1, dir.length()};
+        File[] kids = dir.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory()) {
+                    long[] sub = countTree(k);
+                    files += sub[0];
+                    bytes += sub[1];
+                } else {
+                    files++;
+                    bytes += k.length();
+                }
+            }
+        }
+        return new long[]{files, bytes};
+    }
+
+    public static boolean isAscii(String s) {
+        if (s == null) return true;
+        for (int i = 0; i < s.length(); i++) if (s.charAt(i) > 127) return false;
+        return true;
+    }
+
+    /** 把临时目录里解出来的内容合并到目标目录：同分区优先 rename，跨分区再复制。 */
+    public static void moveTree(File from, File to) throws IOException {
+        if (from == null || !from.exists()) return;
+        if (to == null) throw new IOException("目标目录为空");
+        //noinspection ResultOfMethodCallIgnored
+        to.mkdirs();
+        File[] kids = from.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            File dst = new File(to, k.getName());
+            if (k.isDirectory()) {
+                moveTree(k, dst);
+                //noinspection ResultOfMethodCallIgnored
+                k.delete();
+            } else {
+                if (dst.exists()) //noinspection ResultOfMethodCallIgnored
+                    dst.delete();
+                if (!k.renameTo(dst)) {
+                    copyFile(k, dst);
+                    //noinspection ResultOfMethodCallIgnored
+                    k.delete();
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        from.delete();
+    }
+
+    public static void copyFile(File src, File dst) throws IOException {
+        File parent = dst.getParentFile();
+        if (parent != null) //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    public static void copyStream(InputStream in, File dst) throws IOException {
+        File parent = dst.getParentFile();
+        if (parent != null) //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        try (OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
+
+    public static boolean deleteQuietBool(File f) {
+        if (f == null || !f.exists()) return true;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteQuiet(k);
+        }
+        //noinspection ResultOfMethodCallIgnored
+        return f.delete() || !f.exists();
+    }
+
+    /** 从同目录说明文件里找「解压码：xxx / 密码: xxx」这类提示。 */
+    private static final Pattern PWD_HINT = Pattern.compile(
+            "(?:解压|压缩)?(?:密码|口令|提取码|解压码)\\s*[:：=]\\s*([^\\s，,。;；、|]+)");
+
+    public static List<String> scanPasswordHints(File folder) {
+        List<String> out = new ArrayList<>();
+        if (folder == null || !folder.isDirectory()) return out;
+        File[] kids = folder.listFiles();
+        if (kids == null) return out;
+        String[] exts = {".txt", ".nfo", ".md", ".ini", ".log", ".url", ".htm", ".html", ".bat"};
+        for (File f : kids) {
+            if (out.size() >= 20) break;
+            if (!f.isFile() || f.length() > 4L * 1024 * 1024) continue;
+            String low = f.getName().toLowerCase(Locale.US);
+            boolean ok = false;
+            for (String e : exts) if (low.endsWith(e)) { ok = true; break; }
+            if (!ok) continue;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                char[] buf = new char[4096];
+                int n;
+                while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
+            } catch (Throwable ignored) { continue; }
+            Matcher m = PWD_HINT.matcher(sb.toString());
+            while (m.find()) {
+                String v = m.group(1).trim();
+                while (v.startsWith("\"") || v.startsWith("'") || v.startsWith("`")) v = v.substring(1);
+                while (v.endsWith("\"") || v.endsWith("'") || v.endsWith("`")
+                        || v.endsWith("。") || v.endsWith("．")) {
+                    v = v.substring(0, v.length() - 1);
+                }
+                if (!v.isEmpty() && v.length() <= 64 && !out.contains(v)) out.add(v);
+                if (out.size() >= 20) break;
+            }
+        }
+        return out;
+    }
+
+    public static String sha256(File file) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        return sb.toString();
+    }
+
+    public static void writeText(File file, String text, Charset cs) throws IOException {
+        File parent = file.getParentFile();
+        if (parent != null) //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(cs == null ? StandardCharsets.UTF_8 : cs));
+        }
+    }
+
+    /** 与电脑版一致的「拖我校验.bat」脚本。 */
+    public static final String DRAG_VERIFY_BAT = "@echo off\r\n"
+            + "chcp 936 >nul 2>nul\r\n"
+            + "title 压缩包完整性校验\r\n"
+            + "setlocal enabledelayedexpansion\r\n\r\n"
+            + "if \"%~1\"==\"\" (\r\n"
+            + "  echo.\r\n"
+            + "  echo   用法：把压缩包（或它的任意一卷）拖到本文件图标上，\r\n"
+            + "  echo         程序会自动算出 SHA-256，并告诉你有没有损坏。\r\n"
+            + "  echo.\r\n"
+            + "  pause\r\n"
+            + "  exit /b 0\r\n"
+            + ")\r\n\r\n"
+            + "set \"FILE=%~f1\"\r\n"
+            + "set \"DIR=%~dp0\"\r\n"
+            + "set \"FOUND=\"\r\n"
+            + "for %%s in (\"%DIR%*.sha256\") do set \"FOUND=1\"\r\n"
+            + "if not defined FOUND (\r\n"
+            + "  echo.\r\n"
+            + "  echo   这个文件夹里没有 .sha256 校验文件，没法校验。\r\n"
+            + "  echo   请把校验文件和压缩包放在一起。\r\n"
+            + "  echo.\r\n"
+            + "  pause\r\n"
+            + "  exit /b 1\r\n"
+            + ")\r\n\r\n"
+            + "echo.\r\n"
+            + "echo   文件：%~nx1\r\n"
+            + "echo   正在计算 SHA-256，大文件请稍等 ...\r\n"
+            + "set \"GOT=\"\r\n"
+            + "for /f \"skip=1 delims=\" %%a in ('certutil -hashfile \"%FILE%\" SHA256') do (\r\n"
+            + "  if not defined GOT set \"GOT=%%a\"\r\n"
+            + ")\r\n"
+            + "set \"GOT=%GOT: =%\"\r\n"
+            + "if not defined GOT (\r\n"
+            + "  echo   算不出校验值，文件可能读不了或者没下载完整。\r\n"
+            + "  echo.\r\n"
+            + "  pause\r\n"
+            + "  exit /b 1\r\n"
+            + ")\r\n"
+            + "echo   本机算出：%GOT%\r\n"
+            + "echo.\r\n"
+            + "findstr /i /c:\"%GOT%\" \"%DIR%*.sha256\" >nul 2>nul\r\n"
+            + "if errorlevel 1 (\r\n"
+            + "  echo   [失败] 校验值和记录对不上 —— 文件已损坏或被改动，请重新下载\r\n"
+            + ") else (\r\n"
+            + "  echo   [通过] 文件完好，可以放心使用\r\n"
+            + ")\r\n"
+            + "echo.\r\n"
+            + "pause\r\n"
+            + "endlocal\r\n";
 }

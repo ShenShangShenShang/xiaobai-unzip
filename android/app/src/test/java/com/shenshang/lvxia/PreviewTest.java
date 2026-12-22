@@ -29,10 +29,17 @@ import org.robolectric.shadows.ShadowLooper;
 @Config(sdk = 33, qualifiers = "zh-rCN-w411dp-h891dp-xhdpi")
 public class PreviewTest {
 
+    private File shotFile(String name) {
+        File dir = new File(System.getProperty("java.io.tmpdir"), "lvxia-preview");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return new File(dir, name);
+    }
+
     @Test
     public void renderHome() throws Exception {
         ActivityController<MainActivity> c = Robolectric.buildActivity(MainActivity.class).setup();
-        shoot(c.get(), "/tmp/lvxia_ui_home.png", false);
+        shoot(c.get(), shotFile("lvxia_ui_home.png").getAbsolutePath(), false);
     }
 
     @Test
@@ -52,7 +59,7 @@ public class PreviewTest {
         fieldBar(a, "barTotal").setProgress(0.62f);
         fieldBar(a, "barFile").setProgress(0.35f);
 
-        shoot(a, "/tmp/lvxia_ui_task.png", true);
+        shoot(a, shotFile("lvxia_ui_task.png").getAbsolutePath(), true);
     }
 
     private UiKit.Bar fieldBar(MainActivity a, String name) throws Exception {
@@ -122,7 +129,7 @@ public class PreviewTest {
         Canvas canvas = new Canvas(bmp);
         canvas.drawColor(0xFFF2F3F5);
         decor.draw(canvas);
-        File out = new File("/tmp/lvxia_ui_compress.png");
+        File out = shotFile("lvxia_ui_compress.png");
         try (FileOutputStream fo = new FileOutputStream(out)) {
             bmp.compress(Bitmap.CompressFormat.PNG, 100, fo);
         }

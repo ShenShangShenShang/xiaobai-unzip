@@ -1,6 +1,6 @@
 """
 ui.py — 小白解压
-界面：解压（浏览/选择性解压/密码轮询） / 压缩（三档/分卷/线程 n-1） / 密码本
+界面：解压（浏览/选择性解压/密码轮询） / 压缩（三档/分卷/线程可选 1~N-1） / 密码本
 """
 import os
 import math
@@ -51,7 +51,7 @@ except Exception:
     HAS_TRAY = False
 from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, Entry,
                   find_archives_in, out_dir_for, delete_with_volumes,
-                  scan_password_hints, first_volume, split_volume,
+                  scan_password_hints, first_volume, split_volume, simple_passwords,
                   cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
@@ -360,7 +360,10 @@ class App:
             self.base_dir = os.path.dirname(os.path.abspath(sys.executable))
         else:
             self.base_dir = os.path.dirname(os.path.abspath(__file__))
-        self.book = PasswordBook(os.path.join(self.base_dir, "passwords.json"))
+        # 密码本内置默认条目；用户修改保存在 %APPDATA%\XiaobaiUnzip，
+        # 不依赖 exe 同目录的 passwords.json。旧版同目录文件只在首次升级时迁移。
+        self.book = PasswordBook()
+        self.book.import_legacy(os.path.join(self.base_dir, "passwords.json"))
         self.dark = self._load_dark()
         self.close_to_tray = bool(self._setting("close_to_tray", True))
         self.P = _palette(self.dark)
@@ -396,13 +399,24 @@ class App:
 
         # 支持把文件拖到 exe 图标上（可以一次拖多个）
         files = [a for a in sys.argv[1:] if os.path.isfile(a)]
-        if len(files) == 1:
-            self.root.after(300, lambda: self.open_archive(files[0]))
-        elif files:
-            self.root.after(300, lambda: self.add_batch(files))
+        if files:
+            self.root.after(300, lambda: self._handle_dropped_paths(files))
 
         if not self.sz.available():
             self.log("未找到 7z 引擎，请把 7z.exe 放到程序目录的 bin 文件夹下。")
+
+    # ------------------------------------------------ 候选密码
+    def _candidate_passwords(self):
+        """解压候选：常规密码本（按命中排序）在前，再接运行时简单密码池。
+        简单密码池不写入密码本、不在密码本界面显示；只有真正命中后
+        才会通过 _remember_password 记进常规密码本。"""
+        cands = list(self.book.ordered())
+        seen = set(cands)
+        for p in simple_passwords():
+            if p not in seen:
+                seen.add(p)
+                cands.append(p)
+        return cands
 
     # ------------------------------------------------ 样式
     def _sync_titlebar(self, win=None):
@@ -614,7 +628,20 @@ class App:
 
         ttk.Separator(side, orient="horizontal").pack(fill="x", pady=10)
 
-        ttk.Label(side, text="解压到", foreground=self.P["sub"]).pack(anchor="w", pady=(0, 5))
+        ttk.Label(side, text="默认解压目录", foreground=self.P["sub"]).pack(anchor="w", pady=(0, 5))
+        rowd = ttk.Frame(side)
+        rowd.pack(fill="x", pady=(0, 8))
+        self.def_unzip_var = tk.StringVar(value=self._default_unzip_base())
+        self.def_unzip_entry = ttk.Entry(rowd, textvariable=self.def_unzip_var)
+        self.def_unzip_entry.pack(side="left", fill="x", expand=True)
+        self.def_unzip_entry.bind("<Return>", lambda e: self._save_page_default("unzip_out_dir", self.def_unzip_var))
+        self.def_unzip_entry.bind("<FocusOut>", lambda e: self._save_page_default("unzip_out_dir", self.def_unzip_var))
+        self._rb(rowd, "选择", lambda: self._pick_page_default("unzip_out_dir", self.def_unzip_var),
+                 height=30, width=52).pack(side="left", padx=(6, 0))
+        self._rb(rowd, "清除", lambda: self._clear_page_default("unzip_out_dir", self.def_unzip_var),
+                 height=30, width=52).pack(side="left", padx=(4, 0))
+
+        ttk.Label(side, text="本次解压到", foreground=self.P["sub"]).pack(anchor="w", pady=(0, 5))
         row = ttk.Frame(side)
         row.pack(fill="x")
         self.out_var = tk.StringVar(value="")
@@ -723,6 +750,7 @@ class App:
                                 ("档位", self.level_var, list(LEVELS.keys()))):
             ttk.Combobox(self._row(side, text), textvariable=val, values=vals,
                          state="readonly").pack(side="left", fill="x", expand=True)
+        self.fmt_var.trace_add("write", lambda *_: self._on_fmt_change())
 
         # 分卷：先选「按大小」还是「按数量」，下面那行跟着换
         self.vol_mode_var = tk.StringVar(value="不分卷")
@@ -767,9 +795,25 @@ class App:
         self.pwd_pick.configure(postcommand=self._refresh_pwd_pick)
         self._refresh_pwd_pick()
 
+        rd = self._row(side, "默认压缩目录", width=10)
+        self.zip_default_var = tk.StringVar(value=self._output_dir_setting("compress_out_dir"))
+        self.zip_default_entry = ttk.Entry(rd, textvariable=self.zip_default_var)
+        self.zip_default_entry.pack(side="left", fill="x", expand=True)
+        self.zip_default_entry.bind(
+            "<Return>", lambda e: self._save_page_default("compress_out_dir", self.zip_default_var))
+        self.zip_default_entry.bind(
+            "<FocusOut>", lambda e: self._save_page_default("compress_out_dir", self.zip_default_var))
+        self._rb(rd, "选择", lambda: self._pick_page_default("compress_out_dir", self.zip_default_var),
+                 height=26, width=48).pack(side="left", padx=(6, 0))
+        self._rb(rd, "清除", lambda: self._clear_page_default("compress_out_dir", self.zip_default_var),
+                 height=26, width=48).pack(side="left", padx=(4, 0))
+
         self.out_file = tk.StringVar(value="")
-        ro = self._row(side, "输出")
-        ttk.Entry(ro, textvariable=self.out_file).pack(side="left", fill="x", expand=True)
+        self._out_file_auto = True
+        ro = self._row(side, "本次压缩到", width=10)
+        self.out_file_entry = ttk.Entry(ro, textvariable=self.out_file)
+        self.out_file_entry.pack(side="left", fill="x", expand=True)
+        self.out_file_entry.bind("<KeyRelease>", self._on_out_file_edited)
         self._rb(ro, "另存为", self.pick_out_file, height=26, width=64).pack(side="left", padx=(6, 0))
 
         # 嵌套层数：自己填，1 = 普通压缩，大于 1 就把压好的包再套几层
@@ -819,14 +863,20 @@ class App:
 
         bar_r = ttk.Frame(right)
         bar_r.pack(side="bottom", fill="x", pady=(6, 0))
-        self.thread_lbl = ttk.Label(bar_r, text="", foreground=self.P["sub"])
-        self.thread_lbl.pack(side="left")
+        cpus = os.cpu_count() or 2
+        self.max_threads = max(1, cpus - 1)
+        self.threads = self.max_threads
+        ttk.Label(bar_r, text="线程", foreground=self.P["sub"]).pack(side="left")
+        self.thread_var = tk.StringVar(value=str(self.threads))
+        self.thread_spin = ttk.Spinbox(
+            bar_r, from_=1, to=self.max_threads, width=5, justify="center",
+            textvariable=self.thread_var)
+        self.thread_spin.pack(side="left", padx=(5, 4))
+        ttk.Label(bar_r, text=f"最高 {self.max_threads}（N-1）",
+                  foreground=self.P["sub"]).pack(side="left")
         self._rb(bar_r, "清空", self.clear_src, height=28, width=54).pack(side="right")
         self._rb(bar_r, "移除选中", self.rm_src, height=28, width=86).pack(
             side="right", padx=(0, 6))
-        cpus = os.cpu_count() or 2
-        self.threads = max(1, cpus - 1)
-        self.thread_lbl.configure(text=f"线程 {self.threads} / {cpus}")
 
         # 底部通栏：压缩进度
         pz = ttk.Frame(f)
@@ -868,7 +918,7 @@ class App:
         self._rb(foot, "删除选中", self.del_pwd, height=30).pack(side="left")
         self._rb(foot, "导入 txt（每行一条）", self.import_pwd,
                  height=30).pack(side="left", padx=6)
-        ttk.Label(foot, text="双击一行可查看明文；列表里默认打码", foreground="#9a9a9a").pack(side="right")
+        ttk.Label(foot, text="双击查看明文", foreground="#9a9a9a").pack(side="right")
 
         self.refresh_pwd_tree()
 
@@ -896,11 +946,36 @@ class App:
                     except Exception:
                         p = b.decode("utf-8", "ignore")
                     if os.path.isfile(p):
-                        self.msg_q.put(lambda pp=p: self.open_archive(pp))
+                        self.msg_q.put(lambda pp=p: self._handle_dropped_paths([pp]))
             windnd.hook_dropfiles(self.root, func=on_drop)
             self.log("已启用拖拽（备用方案）")
         except Exception as e:
             self.log(f"拖拽不可用：{e}")
+
+    def _handle_dropped_paths(self, files):
+        files = [p for p in files if os.path.isfile(p) or os.path.isdir(p)]
+        if not files:
+            return
+        # 在压缩页拖进来 = 往压缩列表里加东西，而不是当压缩包打开
+        if getattr(self, "_page", "unzip") == "zip":
+            added = 0
+            for p in files:
+                if p not in self.sources:
+                    self.sources.append(p)
+                    added += 1
+            self.last_dropped = list(files)
+            self._refresh_src()
+            self.log(f"压缩列表加了 {added} 项")
+            return
+        self.last_dropped = list(files)
+        # 正在压缩/解压时又拖进来东西：另开一个窗口处理，不打断当前任务
+        if self._busy and self._spawn_instance(files):
+            return
+        if len(files) == 1:
+            self.batch = []
+            self.open_archive(files[0])
+        else:
+            self.add_batch(files)
 
     def _on_dnd_drop(self, event):
         """tkinterdnd2 的拖放入口，一定在主线程，可以放心直接操作界面"""
@@ -928,26 +1003,7 @@ class App:
                      and os.path.abspath(p) not in self._internal_drag]
         if not files:
             return
-        # 在压缩页拖进来 = 往压缩列表里加东西，而不是当压缩包打开
-        if getattr(self, "_page", "unzip") == "zip":
-            added = 0
-            for p in files:
-                if p not in self.sources:
-                    self.sources.append(p)
-                    added += 1
-            self.last_dropped = list(files)
-            self._refresh_src()
-            self.log(f"压缩列表加了 {added} 项")
-            return
-        self.last_dropped = list(files)
-        # 正在压缩/解压时又拖进来东西：另开一个窗口处理，不打断当前任务
-        if self._busy and self._spawn_instance(files):
-            return
-        if len(files) == 1:
-            self.batch = []
-            self.open_archive(files[0])
-        else:
-            self.add_batch(files)
+        self._handle_dropped_paths(files)
 
     def _spawn_instance(self, files) -> bool:
         """另起一个本程序进程，把文件交给它。返回是否成功。"""
@@ -1241,7 +1297,7 @@ class App:
         if len(self.batch) > 6:
             self.log(f"  …… 另外 {len(self.batch) - 6} 个")
 
-    def _batch_worker(self, paths):
+    def _batch_worker(self, paths, base_dir=""):
         """批量：一个包一段总进度，包内再按嵌套层细分"""
         n = len(paths)
         seg = 100.0 / max(1, n)
@@ -1255,7 +1311,7 @@ class App:
             self._push_progress("cur", 0, "")
             self.log(f"[{i + 1}/{n}] {os.path.basename(p)}")
             try:
-                res = self.sz.smart_open(p, self.book.ordered())
+                res = self.sz.smart_open(p, self._candidate_passwords())
                 if res["code"] == ERR_PASSWORD:
                     pwd = self._ask_pwd_loop(p)
                     if pwd is None:
@@ -1267,7 +1323,7 @@ class App:
                     fails.append((p, first))
                     self.log(f"   跳过：{first}")
                     continue
-                out = default_out_dir(p, res["entries"])
+                out = default_out_dir(p, res["entries"], base_dir=base_dir or None)
                 got = self._run_deep_extract(out, None, res["archive_used"],
                                              res["matched_password"] or "", show_done=False,
                                              base=i * seg, span=seg)
@@ -1295,7 +1351,8 @@ class App:
                     msg += f"\n…… 另外 {len(fails) - 8} 个"
                 messagebox.showwarning("批量解压", msg)
             else:
-                messagebox.showinfo("完成", f"{ok_n} 个包全部解完，各自放在源文件旁边的同名文件夹里。")
+                where = f"统一放在：\n{base_dir}" if base_dir else "各自放在源文件旁边的同名文件夹里。"
+                messagebox.showinfo("完成", f"{ok_n} 个包全部解完，{where}")
         self.msg_q.put(done)
 
     def _ask_pwd_loop(self, archive):
@@ -1321,11 +1378,11 @@ class App:
                                  else f"解压失败（错误码 {r['code']}）")
         return None
 
-    def _remember_password(self, pwd):
+    def _remember_password(self, pwd, note="解压时手动输入"):
         """把成功使用的密码记进密码本，返回它是否本来就在本里。"""
         existed = pwd in self.book.ordered()
         if not existed:
-            self.book.add(pwd, "解压时手动输入")
+            self.book.add(pwd, note)
         self.book.hit(pwd)
         self.book.save()
         return existed
@@ -1364,12 +1421,12 @@ class App:
                 text=f"壁纸包 · 共 {len(ents)} 项 · 直接解压即可",
                 foreground=self.P["accent"])
             self._fill_tree(ents)
-            self.out_var.set(default_out_dir(path, ents))
+            self.out_var.set(self._unzip_default_out(path, ents))
             self.log(f"打开壁纸包 {os.path.basename(path)}：{len(ents)} 项")
         self.msg_q.put(_do)
 
     def _open_worker(self, path: str):
-        res = self.sz.smart_open(path, self.book.ordered())
+        res = self.sz.smart_open(path, self._candidate_passwords())
         if res["code"] == ERR_PASSWORD:
             # 表头加密：内容列不出来，但不该说「解不开」，等着要密码就行
             self.archive = path
@@ -1388,7 +1445,8 @@ class App:
         self.entries = res["entries"]
         self.checked.clear()
         if self.password:
-            self.book.hit(self.password)
+            self._remember_password(self.password, "自动命中密码")
+            self.msg_q.put(self._refresh_pwd_tree_safe)
         self.msg_q.put(lambda: self._open_ok(res))
 
     def _open_meta(self, res):
@@ -1408,7 +1466,7 @@ class App:
         self.status_lbl.configure(
             text=f"格式 {fmt} · {mode} · {pwd} · 共 {len(self.entries)} 项", foreground=self.P["accent"])
         self._fill_tree(self.entries)
-        self.out_var.set(default_out_dir(self.archive, self.entries))
+        self.out_var.set(self._unzip_default_out(self.archive, self.entries))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，{len(self.entries)} 项，{pwd}")
 
     def _open_locked(self, res):
@@ -1418,7 +1476,7 @@ class App:
             text=f"格式 {fmt} · {mode} · 加密包 · 需要密码（内容暂时看不到）",
             foreground="#b7791f")
         self._fill_tree([])
-        self.out_var.set(default_out_dir(self.archive, []))
+        self.out_var.set(self._unzip_default_out(self.archive, []))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，"
                  f"文件名也被加密了，点「全部解压」时会让你输入密码")
 
@@ -1606,15 +1664,15 @@ class App:
             # 一次选了多个包：各自解到各自的文件夹
             self.busy(True)
             self._push_progress("total", 0, "开始")
-            threading.Thread(target=self._batch_worker, args=(list(self.batch),),
-                             daemon=True).start()
+            threading.Thread(target=self._batch_worker,
+                             args=(list(self.batch), self._default_unzip_base()), daemon=True).start()
             return
         if not self.archive:
             messagebox.showinfo("提示", "先选一个压缩包")
             return
         out = self.out_var.get().strip()
         if not out:
-            out = default_out_dir(self.archive, self.entries)
+            out = self._unzip_default_out(self.archive, self.entries)
             self.out_var.set(out)
         if all_items:
             items = None
@@ -1643,7 +1701,7 @@ class App:
         try:
             # 浏览时剥出来的内层包可能已经被清掉了（比如上次任务收尾），重新剥一次
             if not archive_used or not os.path.isfile(archive_used):
-                res = self.sz.smart_open(self.archive, self.book.ordered(), dest=out)
+                res = self.sz.smart_open(self.archive, self._candidate_passwords(), dest=out)
                 if res["code"] == OK and res["archive_used"]:
                     archive_used = res["archive_used"]
                     self.archive_used = archive_used
@@ -1842,6 +1900,16 @@ class App:
             nb += max(0, int(getattr(e, "size", 0) or 0))
         return (files or None), nf, nb
 
+    def _pwd_try_logger(self, total):
+        """候选密码很多（常规密码本 + 内置简单密码池）时，轮询过程中每 200 条报一次进度。"""
+        if total <= 40:
+            return None
+
+        def on_try(i, n, _pwd):
+            if i == 0 or (i + 1) % 200 == 0:
+                self.log(f"   正在拿密码本逐个校验密码（第 {i + 1}/{n} 条）…")
+        return on_try
+
     def _extract_one_layer(self, archive, dst, items, progress=None):
         """解一层。密码本没命中就弹框问用户，输对了自动存进密码本。返回 (成功?, 密码)"""
         self._last_pwd_reason = ""
@@ -1877,8 +1945,8 @@ class App:
                 st["name"] = os.path.basename(name.replace("\\", "/"))
             _emit()
 
-        # 候选密码 = 密码本 + 同目录说明文件里写的「解压码：xxx」
-        cands = list(self.book.ordered())
+        # 候选密码 = 常规密码本 + 运行时简单密码池 + 同目录说明文件里写的「解压码：xxx」
+        cands = self._candidate_passwords()
         try:
             hints = scan_password_hints(os.path.dirname(os.path.abspath(archive)))
         except Exception:
@@ -1890,7 +1958,8 @@ class App:
                     cands.append(h)
 
         code, pwd, msg = self.sz.extract_with_passwords(
-            archive, dst, cands, items, on_7z)
+            archive, dst, cands, items, on_7z, on_try=self._pwd_try_logger(len(cands)))
+        pwd_counted = False
 
         if code == ERR_PASSWORD:
             tip = ("密码本里没有能解开的密码。\n"
@@ -1913,11 +1982,17 @@ class App:
             if code == OK:
                 pwd = newpwd
                 existed = self._remember_password(newpwd)
+                pwd_counted = True
                 self.log(f"密码正确，已{'更新' if existed else '存入'}密码本：{newpwd}")
             elif code == ERR_PASSWORD:
                 self._last_pwd_reason = "密码不正确"
 
         if code == OK:
+            if pwd and not pwd_counted and pwd != (self.password or ""):
+                # 自动轮询命中的密码才记进常规密码本（简单密码池本身不落盘）
+                existed = self._remember_password(pwd, "自动命中密码")
+                self.msg_q.put(self._refresh_pwd_tree_safe)
+                self.log(f"   密码命中，已{'更新' if existed else '存入'}密码本")
             self.log(f"   解出 {os.path.basename(archive)} → {dst}")
             return True, pwd
 
@@ -1984,13 +2059,31 @@ class App:
         hint = getattr(self, "src_hint", None)
         if hint is not None and "text" in hint.keys():
             hint.configure(text=f"共 {n} 项" if n else "未添加文件")
-        if self.sources and not self.out_file.get().strip():
-            self.out_file.set(suggest_out_file(self.sources[0], self.fmt_var.get()))
+        if self.sources:
+            if not self.out_file.get().strip() or getattr(self, "_out_file_auto", True):
+                self.out_file.set(self._compress_default_file(self.sources[0]))
+                self._out_file_auto = True
+        elif getattr(self, "_out_file_auto", True):
+            self.out_file.set("")
+
+    def _on_out_file_edited(self, event=None):
+        self._out_file_auto = False
+
+    def _on_fmt_change(self):
+        try:
+            if getattr(self, "_out_file_auto", True) and getattr(self, "sources", None):
+                self.out_file.set(self._compress_default_file(self.sources[0]))
+        except Exception:
+            pass
 
     def pick_out_file(self):
+        cur = self.out_file.get().strip()
+        init = os.path.dirname(cur) if cur else self._default_compress_base()
         p = filedialog.asksaveasfilename(title="输出文件", defaultextension=".7z",
+                                         initialdir=init or None,
                                          filetypes=[("7z 压缩包", "*.7z"), ("zip 压缩包", "*.zip")])
         if p:
+            self._out_file_auto = False
             self.out_file.set(p)
 
     SEP = "  ·  "
@@ -2033,6 +2126,17 @@ class App:
         if self.del_after_zip_var.get() and not self.verify_zip_var.get():
             self.verify_zip_var.set(True)
             self.log("已自动开启「压缩后校验」：删除源文件必须先校验通过")
+
+    def _chosen_threads(self):
+        """读取线程数选择：限制在 1 ~ N-1，填坏了就回到默认 N-1。"""
+        try:
+            n = int(str(self.thread_var.get()).strip())
+        except Exception:
+            n = self.max_threads
+        n = max(1, min(n, self.max_threads))
+        self.thread_var.set(str(n))
+        self.threads = n
+        return n
 
     def do_compress(self):
         if not self.sources:
@@ -2108,12 +2212,13 @@ class App:
                     "只有校验通过才会删除这些源文件（文件夹会整个删掉）：\n"
                     f"{names}{more}\n\n继续吗？"):
                 return
-        self.log(f"开始压缩：{lv}｜{vol}｜线程 {self.threads}｜格式 {fmt}"
+        threads = self._chosen_threads()
+        self.log(f"开始压缩：{lv}｜{vol}｜线程 {threads}｜格式 {fmt}"
                  f"{'｜嵌套 %d 层' % layers if layers > 1 else ''} → {out}")
         self.busy(True)
         self._push_progress("zip", 0, "开始")
         threading.Thread(target=self._compress_worker,
-                         args=(list(self.sources), out, lv, vol, pwd, self.threads, fmt, layers),
+                         args=(list(self.sources), out, lv, vol, pwd, threads, fmt, layers),
                          daemon=True).start()
 
     def _sha256_of(self, path):
@@ -2383,6 +2488,109 @@ endlocal
         except Exception:
             pass
 
+    @staticmethod
+    def _desktop_dir():
+        if os.name == "nt":
+            try:
+                import ctypes
+                buf = ctypes.create_unicode_buffer(260)
+                fn = ctypes.windll.shell32.SHGetFolderPathW
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                               ctypes.c_uint, ctypes.c_wchar_p]
+                fn.restype = ctypes.c_long
+                if fn(None, 0x10, None, 0, buf) == 0 and buf.value:
+                    return buf.value
+            except Exception:
+                pass
+        return os.path.join(os.path.expanduser("~"), "Desktop")
+
+    def _output_dir_setting(self, key):
+        """没写过设置时初始默认桌面；显式清空过则返回空串（跟随源文件/压缩包）。"""
+        data = self._read_settings()
+        if key in data:
+            return str(data.get(key) or "").strip()
+        return self._desktop_dir()
+
+    def _default_unzip_base(self):
+        return self._output_dir_setting("unzip_out_dir")
+
+    def _default_compress_base(self):
+        return self._output_dir_setting("compress_out_dir")
+
+    def _unzip_default_out(self, archive, entries=None):
+        return default_out_dir(archive, entries, base_dir=(self._default_unzip_base() or None))
+
+    def _compress_default_file(self, first_source):
+        fmt = self.fmt_var.get() if hasattr(self, "fmt_var") else "7z"
+        return suggest_out_file(first_source, fmt,
+                                base_dir=(self._default_compress_base() or None))
+
+    @staticmethod
+    def _same_path(a, b):
+        if not a and not b:
+            return True
+        if not a or not b:
+            return False
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+    def _save_page_default(self, key, var, parent=None):
+        """页面里的默认目录改动立即写入 settings.json；空值 = 清空默认固定目录。"""
+        old = self._output_dir_setting(key)
+        label = "解压默认目录" if key == "unzip_out_dir" else "压缩默认目录"
+        raw = (var.get() or "").strip().strip('"')
+        p = raw
+        if p:
+            p = os.path.abspath(os.path.expanduser(p))
+            if os.path.exists(p) and not os.path.isdir(p):
+                messagebox.showwarning("路径不对", f"{label}要填文件夹，不是文件：\n{p}", parent=parent)
+                var.set(old)
+                return False
+            try:
+                os.makedirs(p, exist_ok=True)
+            except Exception as e:
+                messagebox.showwarning("路径不可用", f"{label}无法创建或访问：\n{p}\n\n{e}", parent=parent)
+                var.set(old)
+                return False
+        var.set(p)
+        if self._same_path(p, old):
+            return True
+        self._set_setting(key, p)
+        if key == "unzip_out_dir":
+            self.log("解压默认目录已设为：" + (p or "跟随压缩包所在目录"))
+            if self.archive and hasattr(self, "out_var"):
+                cur = self.out_var.get().strip()
+                try:
+                    old_default = default_out_dir(self.archive, self.entries, base_dir=old or None)
+                    same = (not cur) or self._same_path(cur, old_default)
+                except Exception:
+                    same = not cur
+                if same:
+                    self.out_var.set(self._unzip_default_out(self.archive, self.entries))
+        else:
+            self.log("压缩默认目录已设为：" + (p or "跟随源文件所在目录"))
+            if (hasattr(self, "out_file") and getattr(self, "_out_file_auto", True)
+                    and getattr(self, "sources", None)):
+                self.out_file.set(self._compress_default_file(self.sources[0]))
+                self._out_file_auto = True
+        return True
+
+    def _clear_page_default(self, key, var):
+        var.set("")
+        self._save_page_default(key, var)
+
+    def _pick_page_default(self, key, var):
+        cur = (var.get() or "").strip().strip('"')
+        if cur and os.path.isdir(cur):
+            init = cur
+        elif cur:
+            init = os.path.dirname(cur)
+        else:
+            init = self._desktop_dir()
+        d = filedialog.askdirectory(title="选择默认输出目录", initialdir=init or "")
+        if d:
+            var.set(os.path.normpath(d))
+            self._save_page_default(key, var)
+
     def create_desktop_shortcut(self):
         """在桌面创建一个指向本程序的快捷方式，返回 (成功?, 路径或错误)。"""
         try:
@@ -2538,7 +2746,7 @@ endlocal
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v2.8.0（解压 / 压缩 / 密码本 / 壁纸包）"),
+            ("版本", "v2.10.2（解压 / 压缩 / 密码本 / 壁纸包）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),

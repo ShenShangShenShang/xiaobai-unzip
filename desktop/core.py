@@ -2,16 +2,20 @@
 core.py — 7z 引擎封装（解压/压缩/浏览/密码轮询/伪装识别）
 基于 hxz393/BrutalityExtractor 的 7z 调用方式与错误码判定逻辑改写。
 """
+import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional, List, Dict
 
@@ -547,6 +551,99 @@ def parse_slt(text: str) -> List[Entry]:
     return out
 
 
+# ---------------------------------------------------------------- ZIP 快速校验
+
+_ZIP_PY_METHODS = (0, 8, 12, 14)   # Python zipfile 自己能解的压缩方式：存储 / deflate / bzip2 / lzma
+
+
+def _zip_aes_strength(info) -> Optional[int]:
+    """从 ZIP 条目的扩展字段 0x9901 里读 WinZip AES 强度：1=AES-128, 2=AES-192, 3=AES-256。"""
+    ex = info.extra or b""
+    i = 0
+    while i + 4 <= len(ex):
+        hid = ex[i] | (ex[i + 1] << 8)
+        ln = ex[i + 2] | (ex[i + 3] << 8)
+        if hid == 0x9901 and ln >= 7 and i + 4 + ln <= len(ex):
+            return ex[i + 8]      # 数据段：版本(2) + "AE"(2) + 强度(1) + 实际压缩方式(2)
+        if ln <= 0:
+            break
+        i += 4 + ln
+    return None
+
+
+def _make_zip_checker(archive: str):
+    """造一个「进程内秒验 ZIP 密码」的函数 check(pwd) -> bool；不是 ZIP / 校验不了返回 None。
+    支持 ZipCrypto（标准库 zipfile）和 WinZip AES（PBKDF2-HMAC-SHA1 1000 轮 + 2 字节校验值）。
+    密码本里上千条候选时，走这里 1 秒内就能筛完，不用每条都启动一次 7z。"""
+    try:
+        fh = open(archive, "rb")
+        zf = zipfile.ZipFile(fh)
+        infos = zf.infolist()
+    except Exception:
+        return None
+    enc = [i for i in infos if (i.flag_bits & 0x1) and i.file_size > 0 and not i.is_dir()]
+    if not enc:
+        return None
+    info = min(enc, key=lambda i: i.file_size or 0)
+
+    if info.compress_type == 99:          # WinZip AES
+        key_len = {1: 16, 2: 24, 3: 32}.get(_zip_aes_strength(info))
+        if not key_len:
+            return None
+        salt_len = key_len // 2
+        try:
+            fh.seek(info.header_offset)
+            hdr = fh.read(30)
+            if len(hdr) < 30 or hdr[:4] != b"PK\x03\x04":
+                return None
+            fn_len, ex_len = struct.unpack("<HH", hdr[26:30])
+            fh.seek(info.header_offset + 30 + fn_len + ex_len)
+            blob = fh.read(salt_len + 2)
+        except Exception:
+            return None
+        if len(blob) != salt_len + 2:
+            return None
+        salt, ver = blob[:salt_len], blob[salt_len:]
+
+        def check_aes(pwd: str) -> bool:
+            try:
+                dk = hashlib.pbkdf2_hmac("sha1", pwd.encode("utf-8"), salt, 1000,
+                                         2 * key_len + 2)
+            except Exception:
+                return False
+            return dk[-2:] == ver
+
+        return check_aes
+
+    if info.compress_type not in _ZIP_PY_METHODS:
+        return None
+
+    def check_zipcrypto(pwd: str) -> bool:
+        try:
+            zf.setpassword(pwd.encode("utf-8"))
+            with zf.open(info) as f:
+                if not f.read(1):
+                    return False
+        except Exception:
+            return False
+        # ZipCrypto 的校验位只有 1 字节，286 次里会有一次撞车（1/256）。
+        # 撞车时 7z 会吐出一小段乱码再报 CRC 错，所以要用 Python 再严格核实一次：
+        # 读完整个探针条目，让 zipfile 自己核对 CRC32；条目太大就多读一截，
+        # Deflate/Bzip2 的乱码基本当场报错。
+        try:
+            size = info.file_size or 0
+            with zf.open(info) as f2:
+                if size <= 32 * 1024 * 1024:
+                    f2.read()
+                else:
+                    f2.read(256 * 1024)
+            return True
+        except Exception:
+            return False
+
+    return check_zipcrypto
+
+
 # ---------------------------------------------------------------- 引擎
 
 class SevenZip:
@@ -610,60 +707,80 @@ class SevenZip:
         code, ents, err = self.list_entries(archive, password)
         if code != OK or not ents:
             return False, "读不到包内清单，无法校验：" + (err or "")[-160:]
+        def clean_rel(x) -> str:
+            x = str(x).replace("\\", "/")
+            while x.startswith("./"):
+                x = x[2:]
+            return x.strip("/")
+
         sel = None
         if items:
-            sel = [str(i).replace("\\", "/").strip("/") for i in items]
+            sel = []
+            for i in items:
+                s = clean_rel(i)
+                if s.endswith("/*"):
+                    s = s[:-2]
+                elif s.endswith("*"):
+                    s = s[:-1].rstrip("/")
+                sel.append(s)
         ok_n = bad_n = nocrc_n = enc_n = 0
         problems = []
+        matched_sel = False
         enc_any = any(getattr(e, "encrypted", False) for e in ents)
+        is_rar = sniff_format(archive) == "rar"
+        def in_sel(e) -> bool:
+            if not sel:
+                return True
+            pn = clean_rel(e.path)
+            return any(pn == s or pn.startswith(s + "/") for s in sel)
         if enc_any:
             # RAR5 加密条目：7z 在列表里报的那个 CRC 不是明文 CRC（拿正确密码
             # 解出来也对不上），逐条复算必然全红。改成让 7z 自己整包测试——
             # 它会解密、逐条验 CRC，返回码为 0 就说明包和解出来的内容都对。
             if progress:
                 progress(0, "加密包整包测试中…")
-            sel_paths = [e.path for e in ents
-                         if not e.is_dir and (not sel or any(
-                             str(e.path).replace("\\", "/").lstrip("./") == s
-                             or str(e.path).replace("\\", "/").lstrip("./").startswith(s + "/")
-                             for s in sel))]
+            sel_paths = [e.path for e in ents if not e.is_dir and in_sel(e)]
             tc, tmsg = self.test(archive, password, sel_paths)
             if tc != OK:
                 return False, ("加密包自检没通过（7z 整包测试报错）：\n"
                                + (tmsg or "")[-300:])
         for e in ents:
-            if e.is_dir:
-                continue
             p = e.path.replace("\\", "/")
-            if sel and not any(p == s or p.startswith(s + "/") for s in sel):
+            pn = clean_rel(p)
+            chosen = in_sel(e)
+            if sel and chosen:
+                matched_sel = True
+            if not chosen or e.is_dir:
                 continue
-            local = os.path.join(base_dir, *[seg for seg in p.split("/") if seg])
+            local = os.path.join(base_dir, *[seg for seg in p.split("/") if seg and seg != "."])
             if not os.path.isfile(local):
                 bad_n += 1
-                problems.append(f"{p}  缺失")
+                problems.append(f"{pn}  缺失")
                 continue
             try:
                 sz = os.path.getsize(local)
             except Exception:
                 bad_n += 1
-                problems.append(f"{p}  读不到")
+                problems.append(f"{pn}  读不到")
                 continue
-            if e.size and sz != e.size:
+            # 空文件（期望大小 0）也要比大小，不能因为 0 是假值就跳过
+            if sz != e.size:
                 bad_n += 1
-                problems.append(f"{p}  大小不符 {sz}/{e.size}")
+                problems.append(f"{pn}  大小不符 {sz}/{e.size}")
                 continue
-            # RAR5 加密条目上 7z 报的这个 CRC 不是明文 CRC（拿正确密码解出来也
+            # RAR 加密条目上 7z 报的 CRC 不是明文 CRC（拿正确密码解出来也
             # 对不上），只有大小可信；这类条目在解压时 7z 已逐条验过 CRC，
-            # 校验阶段就只比大小，免得整包报「全部不符」。
-            if e.crc and not e.encrypted:
+            # 校验阶段就只比大小，免得整包报「全部不符」。其它格式（如 7z
+            # 加密条目）只要列表给了明文 CRC，就继续逐条复算。
+            if e.crc and not (e.encrypted and is_rar):
                 got = self.crc32_file(local)
                 if got is None:
                     bad_n += 1
-                    problems.append(f"{p}  读取失败")
+                    problems.append(f"{pn}  读取失败")
                     continue
                 if f"{got:08X}" != e.crc.strip().upper():
                     bad_n += 1
-                    problems.append(f"{p}  CRC 不符 {got:08X}/{e.crc}")
+                    problems.append(f"{pn}  CRC 不符 {got:08X}/{e.crc}")
                     continue
             elif e.encrypted:
                 enc_n += 1
@@ -671,7 +788,9 @@ class SevenZip:
                 nocrc_n += 1
             ok_n += 1
             if progress:
-                progress(ok_n + bad_n, p)
+                progress(ok_n + bad_n, pn)
+        if sel and not matched_sel:
+            return False, "选中的条目在包内清单里找不到，无法校验"
         total = ok_n + bad_n
         head = f"校验 {total} 个文件：通过 {ok_n}，失败 {bad_n}"
         if nocrc_n:
@@ -704,18 +823,45 @@ class SevenZip:
             got = p.stdout.read(limit)
         except Exception:
             pass
-        try:
-            p.terminate()
-        except Exception:
-            pass
-        try:
-            p.wait(timeout=5)
-        except Exception:
+        # 读到数据不一定就是密码对：ZipCrypto 校验位只有 1 字节，撞车时 7z 会吐出
+        # 一小段乱码再报 CRC Failed 退出（返回码 2）。所以要看 7z 自己的结局：
+        #   · 进程已经退出 → 返回码 0 才算命中；
+        #   · 还在吐数据（大文件没吐完，读满 limit）→ 掐断进程，算命中。
+        rc = p.poll()
+        if rc is None and len(got) < limit:
             try:
-                p.kill()
+                rc = p.wait(timeout=0.3)
+            except Exception:
+                rc = None
+        if rc is None:
+            try:
+                p.terminate()
             except Exception:
                 pass
-        return len(got) > 0
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            return len(got) >= limit
+        return rc == 0 and len(got) > 0
+
+    # 打开 / 浏览阶段最多拿前几条候选去验密码；密码本里塞了上千条简单密码后，
+    # 剩下的留给「解压」阶段（那里有快速校验，不卡界面）
+    OPEN_PWD_LIMIT = 24
+
+    @staticmethod
+    def _pick_probe(entries) -> Optional[str]:
+        """从条目里挑一个加密文件当「试密码探针」：优先非空条目里体积最小的那个。"""
+        enc = [e for e in entries
+               if getattr(e, "encrypted", False) and not getattr(e, "is_dir", False)]
+        if not enc:
+            return None
+        nonempty = [e for e in enc if (getattr(e, "size", 0) or 0) > 0]
+        pick = min(nonempty or enc, key=lambda e: getattr(e, "size", 0) or 0)
+        return pick.path or None
 
     def open_archive(self, archive: str, passwords: List[str]) -> (int, Optional[str], List[Entry], str):
         """
@@ -732,22 +878,30 @@ class SevenZip:
                 return OK, "", entries, "无需密码"
             # 有加密条目：列目录不要密码，但解压要。
             # 拿密码本里最可能的那几条，对一个加密文件做「开头一点点」的快速校验。
-            probes = [e for e in enc_entries if not getattr(e, "is_dir", False)]
-            probe = min(probes or enc_entries, key=lambda e: getattr(e, "size", 0) or 0).path
-            for pwd in passwords[:12]:
+            zip_check = _make_zip_checker(archive)
+            probe = None if zip_check is not None else self._pick_probe(entries)
+            for pwd in passwords[:self.OPEN_PWD_LIMIT]:
                 if not pwd:
                     continue
-                if self.verify_password(archive, pwd, probe):
+                if zip_check is not None:
+                    ok = zip_check(pwd)
+                else:
+                    ok = bool(probe) and self.verify_password(archive, pwd, probe)
+                if ok:
                     return OK, pwd, entries, f"命中密码：{pwd}"
             return OK, "", entries, f"加密包（{len(enc_entries)} 项内容已加密），解压时需要密码"
         if code != ERR_PASSWORD:
             return code, None, [], err
 
-        for pwd in passwords:
+        # 表头也加密：不输密码连目录都列不出来，只能逐条用 7z 试列目录。
+        # 只试前面几条（常用的都排在前面），免得上千条候选把打开界面卡死。
+        for pwd in passwords[:self.OPEN_PWD_LIMIT]:
+            if not pwd:
+                continue
             code, entries, err = self.list_entries(archive, pwd)
             if code == OK:
                 return OK, pwd, entries, f"命中密码：{pwd}"
-        return ERR_PASSWORD, None, [], "密码本全部试完，没有匹配密码"
+        return ERR_PASSWORD, None, [], "密码本里没有能直接匹配的密码"
 
     def extract(self, archive: str, out_dir: str, password: str = "",
                 items: Optional[List[str]] = None, progress=None) -> (int, str):
@@ -796,17 +950,104 @@ class SevenZip:
 
     def extract_with_passwords(self, archive: str, out_dir: str, passwords: List[str],
                                items: Optional[List[str]] = None,
-                               progress=None) -> (int, Optional[str], str):
-        """解压并轮询密码。"""
+                               progress=None, on_try=None) -> (int, Optional[str], str):
+        """解压并轮询密码。
+
+        先不输密码试一次；要密码时「先快速校验、命中才真正解压」：
+          - ZIP：进程内校验（ZipCrypto / WinZip AES），上千条候选一秒内筛完；
+          - 其它能列出目录的包：挑一个加密条目当探针，只解它开头几 KB；
+          - 表头也加密、列不出目录的包：用 7z 逐个试列目录。
+        on_try(i, total, pwd) 可选，用来给界面报轮询进度（不传密码原文也行）。
+        """
         code, msg = self.extract(archive, out_dir, "", items, progress)
         if code != ERR_PASSWORD:
             return code, "", msg
-        for pwd in passwords:
-            code, msg = self.extract(archive, out_dir, pwd, items, progress)
-            if code == OK:
-                return OK, pwd, msg
-            if code != ERR_PASSWORD:
-                return code, None, msg
+        cands = [p for p in passwords if p]
+        if not cands:
+            return ERR_PASSWORD, None, "密码本全部试完，没有匹配密码"
+
+        zip_check = _make_zip_checker(archive)
+        probe = None
+        if zip_check is None:
+            try:
+                lc, ents, _ = self.list_entries(archive, "")
+                if lc == OK:
+                    probe = self._pick_probe(ents)
+            except Exception:
+                probe = None
+
+        def try_real(pwd: str) -> (int, Optional[str], str):
+            """快速校验说命中了才真正解一遍；误报（ZipCrypto 校验位撞了）就继续。"""
+            c2, msg2 = self.extract(archive, out_dir, pwd, items, progress)
+            if c2 == OK:
+                return OK, pwd, msg2
+            if c2 != ERR_PASSWORD:
+                return c2, None, msg2
+            return -1, None, msg2
+
+        if zip_check is not None:
+            for i, pwd in enumerate(cands):
+                if on_try is not None:
+                    try:
+                        on_try(i, len(cands), pwd)
+                    except Exception:
+                        pass
+                if not zip_check(pwd):
+                    continue
+                r = try_real(pwd)
+                if r[0] != -1:
+                    return r
+            return ERR_PASSWORD, None, "密码本全部试完，没有匹配密码"
+
+        def check_cand(p: str) -> (int, str):
+            """单条快速校验，返回 (code, err)：OK=密码对，ERR_PASSWORD=不对，其它=包有问题。"""
+            if probe:
+                return (OK if self.verify_password(archive, p, probe) else ERR_PASSWORD), ""
+            # 表头加密：列目录都列不出来，只能拿「能不能列出目录」验密码
+            c2, _e2, e2 = self.list_entries(archive, p)
+            return c2, e2
+
+        def handle_check(pwd: str, c: int, err: str):
+            """处理一条校验结果：通过就真解；误报或不对返回 None 继续下一条。"""
+            if c not in (OK, ERR_PASSWORD):
+                return c, None, err
+            if c != OK:
+                return None
+            r = try_real(pwd)
+            return r if r[0] != -1 else None
+
+        if len(cands) > 16:
+            # 非 ZIP 每条都要起一个 7z 进程（约 15~30ms）。候选上千条时开线程池并行，
+            # 多核机器能快好几倍；按批走，批内仍按密码本顺序判定命中。
+            workers = min(8, max(2, os.cpu_count() or 2))
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    for base in range(0, len(cands), workers):
+                        batch = cands[base:base + workers]
+                        if on_try is not None:
+                            try:
+                                on_try(base, len(cands), batch[0])
+                            except Exception:
+                                pass
+                        res = list(ex.map(check_cand, batch))
+                        for j, (c, err) in enumerate(res):
+                            r = handle_check(batch[j], c, err)
+                            if r is not None:
+                                return r
+                return ERR_PASSWORD, None, "密码本全部试完，没有匹配密码"
+            except Exception:
+                pass    # 线程池出问题就退回下面单线程慢慢试
+
+        for i, pwd in enumerate(cands):
+            if on_try is not None:
+                try:
+                    on_try(i, len(cands), pwd)
+                except Exception:
+                    pass
+            c, err = check_cand(pwd)
+            r = handle_check(pwd, c, err)
+            if r is not None:
+                return r
         return ERR_PASSWORD, None, "密码本全部试完，没有匹配密码"
 
     def unwrap_with_7z(self, path: str, outdir: str) -> Optional[str]:
@@ -911,7 +1152,7 @@ class SevenZip:
                               archive_used=inner,
                               message=("已剥开外壳，里面是个加密包，"
                                        "连文件名（表头）都被加密了，列不出内容。\n"
-                                       "密码本里没有能打开它的密码，解压时需要你输入。"))
+                                       "解压时会拿密码本里的密码继续挨个试，都不行再让你输入。"))
                 return result
             if not inner_fmt:
                 # 剥出来的是普通文件，不是压缩包
@@ -942,7 +1183,7 @@ class SevenZip:
             result.update(code=ERR_PASSWORD, mode="direct",
                           real_format=sniff_format(archive),
                           message=("这是个加密包，连文件名（表头）都被加密了，所以列不出内容。\n"
-                                   "密码本里没有能打开它的密码，解压时点「全解」会让你输入。"))
+                                   "点「全解」会拿密码本里的密码挨个试，都不行再让你输入。"))
             return result
 
         # 3. 文件头识别 + 改名重试（用临时副本，不动原文件）
@@ -972,8 +1213,8 @@ class SevenZip:
             result.update(code=ERR_PASSWORD, mode="renamed", real_format=locked[1],
                           archive_used=locked[0],
                           message=("认出来了，它其实是个 ." + locked[1] +
-                                   " 加密包（表头也加密）。密码本里没有能打开它的密码，"
-                                   "解压时需要你输入。"))
+                                   " 加密包（表头也加密）。点「全解」会拿密码本里的密码挨个试，"
+                                   "都不行再让你输入。"))
             return result
 
         # 4. 全部失败 → 给能看懂的说明
@@ -1282,32 +1523,183 @@ def delete_with_volumes(entry: str) -> int:
     return n
 
 
+# ---------------------------------------------------------------- 简单密码池
+
+def simple_passwords() -> List[str]:
+    """常见简单密码池（按命中概率排好序，已去重）：
+    最常用热点 → 重号（1111…88888888）→ 连号（1234…0123456789、9876…）→
+    成对/回文（112233、123123、123321…）→ 000~999 三位数全量（含 001~099）→ 0~99 不补零短号。
+    安卓版 PasswordBook.simplePasswords() 用同一套内容和顺序。"""
+    out: List[str] = []
+    seen = set()
+
+    def add(p: str):
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+
+    # 1. 最常用的热点
+    for p in ("123", "111", "123456", "88888", "66666", "77777",
+              "000", "888", "666", "999", "520", "521", "1314",
+              "8888", "6666", "1111", "9999", "7777", "2222", "3333", "4444", "5555",
+              "1234", "12345", "1234567", "12345678", "123456789", "1234567890",
+              "666666", "888888", "777777", "111111", "999999",
+              "7777777", "6666666", "8888888", "77777777", "66666666", "88888888",
+              "5201314", "1314520", "520520", "woaini", "admin", "abc123",
+              "123321", "123123", "112233", "121212", "654321", "012345", "0123456"):
+        add(p)
+
+    # 2. 重号：1111、22222、88888888、0000 …（最长 9 位）
+    for d in "0123456789":
+        for n in range(4, 10):
+            add(d * n)
+
+    # 3. 连号：正向 1234… / 反向 9876…（4~9 位，含跨 9-0 回绕的）
+    for length in range(4, 10):
+        for start in range(10):
+            add("".join(str((start + i) % 10) for i in range(length)))
+            add("".join(str((start - i) % 10) for i in range(length)))
+
+    # 4. 成对 / 回文 / 叠字
+    for p in ("11223344", "12341234", "56785678", "12121212", "131313",
+              "5201314520", "888999", "666888", "abc123456", "a123456", "qwerty"):
+        add(p)
+
+    # 5. 000~999 三位数全量（001~099 也在里面）
+    for n in range(1000):
+        add("%03d" % n)
+
+    # 6. 不补零的短号 1~99（100~999 与上面补零写法相同，不用重复放）
+    for n in range(1, 100):
+        add(str(n))
+
+    return out
+
+
 # ---------------------------------------------------------------- 密码本
 
+APP_DATA_DIR_NAME = "XiaobaiUnzip"
+PASSWORD_FILE_NAME = "passwords.json"
+
+# 内置默认密码本：随 exe 一起分发，首次运行不依赖任何外部文件。
+DEFAULT_PASSWORDS = (
+    {"password": "shenshangNB", "note": "默认密码", "hits": 0, "last": ""},
+    {"password": "tg@ishaonv", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "zxcvbnm", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "yuanshen", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "nx0704", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "4KHD", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "acg18", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "123", "note": "群常用", "hits": 0, "last": ""},
+    {"password": "lllxy", "note": "hs2整合包", "hits": 4, "last": "2026-12-15 01:48"},
+)
+
+
+def user_data_dir() -> str:
+    """程序自己的用户数据目录（不放在 exe 旁边，保持单文件分发）。"""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return os.path.join(appdata, APP_DATA_DIR_NAME)
+    if os.name == "nt":
+        return os.path.join(os.path.expanduser("~"), "AppData", "Roaming", APP_DATA_DIR_NAME)
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(xdg, APP_DATA_DIR_NAME)
+
+
+def default_passwords_path() -> str:
+    return os.path.join(user_data_dir(), PASSWORD_FILE_NAME)
+
+
+def _clean_password_items(raw) -> Optional[List[Dict]]:
+    if not isinstance(raw, list):
+        return None
+    out: List[Dict] = []
+    seen = set()
+    for it in raw:
+        if not isinstance(it, dict):
+            continue
+        pwd = str(it.get("password") or "").strip()
+        if not pwd or pwd in seen:
+            continue
+        seen.add(pwd)
+        try:
+            hits = int(it.get("hits", 0) or 0)
+        except Exception:
+            hits = 0
+        out.append({
+            "password": pwd,
+            "note": str(it.get("note") or ""),
+            "hits": hits,
+            "last": str(it.get("last") or ""),
+        })
+    return out
+
+
 class PasswordBook:
-    def __init__(self, path: str):
-        self.path = path
+    """常规密码本。
+
+    默认条目内置于 exe；界面里新增、删除、自动命中的记录保存在用户目录的
+    passwords.json（Windows：%APPDATA%\\XiaobaiUnzip\\passwords.json），
+    exe 所在目录不再生成或读取密码本文件。
+    """
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path or default_passwords_path()
         self.items: List[Dict] = []
+        self.loaded_from_store = False
         self.load()
 
+    @staticmethod
+    def _default_items() -> List[Dict]:
+        return [dict(it) for it in DEFAULT_PASSWORDS]
+
     def load(self):
+        self.loaded_from_store = False
         if os.path.isfile(self.path):
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
-                self.items = ([it for it in raw if isinstance(it, dict) and it.get("password")]
-                              if isinstance(raw, list) else [])
+                items = _clean_password_items(raw)
+                if items is not None:
+                    self.items = items
+                    self.loaded_from_store = True
+                    return
             except Exception:
-                self.items = []
-        if not isinstance(self.items, list):
-            self.items = []
+                pass
+        self.items = self._default_items()
 
-    def save(self):
+    def import_legacy(self, path: str) -> bool:
+        """首次升级时把旧版 exe 同目录的 passwords.json 迁进来；已迁过则忽略。"""
+        if self.loaded_from_store or not os.path.isfile(path):
+            return False
         try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(self.items, f, ensure_ascii=False, indent=2)
+            with open(path, "r", encoding="utf-8-sig") as f:
+                raw = json.load(f)
         except Exception:
-            pass
+            return False
+        items = _clean_password_items(raw)
+        if items is None:
+            return False
+        self.items = items
+        return self.save()
+
+    def save(self) -> bool:
+        try:
+            folder = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(folder, exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.items, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp, self.path)
+            self.loaded_from_store = True
+            return True
+        except Exception:
+            return False
 
     def add(self, password: str, note: str = ""):
         for it in self.items:

@@ -25,6 +25,8 @@ import org.robolectric.shadows.ShadowLooper;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
  * 桌面 JVM 上的验证：UI 能不能搭起来、密码本、工具类、文件出口。
@@ -105,6 +107,50 @@ public class CoreTest {
         assertEquals("456", b.ordered().get(0));
         b.clear();
         assertEquals(0, b.load().size());
+    }
+
+    @Test
+    public void simplePasswords_sameContentAndOrderAsDesktop() throws Exception {
+        java.util.List<String> list = PasswordBook.simplePasswords();
+        assertEquals(1302, list.size());
+        assertEquals("123", list.get(0));
+        assertEquals("123456", list.get(2));
+        assertTrue(list.contains("000"));
+        assertTrue(list.contains("001"));
+        assertTrue(list.contains("999"));
+        assertTrue(list.contains("742"));
+        assertTrue(list.contains("99"));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(list.get(i));
+        }
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] digest = md.digest(sb.toString().getBytes(StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder();
+        for (byte x : digest) hex.append(String.format("%02x", x & 0xff));
+        assertEquals("c88c0d721871c5c1b2eee78083bb3629eb22cb49a75dc72efae25aee46cf1866",
+                hex.toString());
+    }
+
+    @Test
+    public void simplePool_notStoredInBook_untilMatched() {
+        PasswordBook b = new PasswordBook(app());
+        b.clear();
+        b.add("myOwnPwd", "常用");
+        java.util.List<String> cands = b.allCandidates();
+        assertTrue(cands.contains("myOwnPwd"));
+        assertTrue(cands.contains("742"));
+        assertEquals("简单密码池不能写进常规密码本", 1, b.load().size());
+        b.hit("999");
+        assertEquals("没命中过的简单密码不能因为 hit 被加进去", 1, b.load().size());
+
+        assertFalse(b.rememberMatched("742"));
+        assertEquals(2, b.load().size());
+        assertTrue(b.rememberMatched("742"));
+        assertEquals(2, b.load().size());
+        assertEquals("742", b.ordered().get(0));
+        b.clear();
     }
 
     // ---------------------------------------------------------------- 出口

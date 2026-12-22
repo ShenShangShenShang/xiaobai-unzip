@@ -51,14 +51,22 @@ public final class CompressEngine {
     public static class Item {
         public final String arcName;
         public final long size;      // -1 未知
+        public final File localFile; // 本地文件（输出记录再压缩时用），否则为 null
+        public final Uri sourceUri;  // SAF 来源（校验后删除源文件时用），否则为 null
         private final Opener opener;
 
         public interface Opener { InputStream open() throws IOException; }
 
         public Item(String arcName, long size, Opener opener) {
+            this(arcName, size, opener, null, null);
+        }
+
+        public Item(String arcName, long size, Opener opener, File localFile, Uri sourceUri) {
             this.arcName = arcName;
             this.size = size;
             this.opener = opener;
+            this.localFile = localFile;
+            this.sourceUri = sourceUri;
         }
 
         InputStream open() throws IOException { return opener.open(); }
@@ -71,6 +79,23 @@ public final class CompressEngine {
         public long volumeBytes = 0;     // 0 = 不分卷
         public File outDir;
         public String baseName = "压缩包";
+        public int threads = defaultThreads();
+    }
+
+    /** 最高线程数：N-1（至少 1）。 */
+    public static int maxThreads() {
+        return Math.max(1, Runtime.getRuntime().availableProcessors() - 1);
+    }
+
+    /** 默认线程数 = 最高线程数 = N-1。 */
+    public static int defaultThreads() {
+        return maxThreads();
+    }
+
+    public static int clampThreads(int requested, int maxThreads) {
+        int max = Math.max(1, maxThreads);
+        if (requested <= 0) return max;
+        return Math.max(1, Math.min(requested, max));
     }
 
     public static class Result {
@@ -101,6 +126,11 @@ public final class CompressEngine {
 
             long total = 0;
             for (Item it : items) if (it.size > 0) total += it.size;
+
+            // 优先走内置 7-Zip 原生引擎：多线程、分卷、密码（含头部加密）都与电脑版一致。
+            // 设备上没有可执行引擎或临时空间不够时返回 null，退回下面的纯 Java 单线程实现。
+            CompressEngine.Result nativeRes = SevenZip.compressNative(ctx, o, items, cb);
+            if (nativeRes != null) return nativeRes;
 
             boolean zip = isZip(o.format);
             if (zip && o.password != null && !o.password.isEmpty()) {
@@ -290,7 +320,8 @@ public final class CompressEngine {
             String name = displayName(ctx, u);
             long size = sizeOf(ctx, u);
             if (name == null || name.isEmpty()) name = "文件" + out.size();
-            out.add(new Item(name, size, () -> cr.openInputStream(u)));
+            final Uri uri = u;
+            out.add(new Item(name, size, () -> cr.openInputStream(uri), null, uri));
         }
         return out;
     }
@@ -320,7 +351,7 @@ public final class CompressEngine {
                 String arc = name;
                 for (int i = 2; i < 1000 && hasArcName(out, arc); i++) arc = name + "(" + i + ")";
                 final File f = root;
-                out.add(new Item(arc, f.length(), () -> new FileInputStream(f)));
+                out.add(new Item(arc, f.length(), () -> new FileInputStream(f), f, null));
             }
         }
         return out;
@@ -341,7 +372,7 @@ public final class CompressEngine {
                 walkFile(f, arc, out, depth + 1);
             } else if (f.length() >= 0) {
                 final File file = f;
-                out.add(new Item(arc, file.length(), () -> new FileInputStream(file)));
+                out.add(new Item(arc, file.length(), () -> new FileInputStream(file), file, null));
             }
         }
     }
@@ -368,7 +399,8 @@ public final class CompressEngine {
                     walk(ctx, treeUri, id, arc, out, depth + 1);
                 } else {
                     Uri file = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
-                    out.add(new Item(arc, size, () -> cr.openInputStream(file)));
+                    final Uri furi = file;
+                    out.add(new Item(arc, size, () -> cr.openInputStream(furi), null, furi));
                 }
             }
         }

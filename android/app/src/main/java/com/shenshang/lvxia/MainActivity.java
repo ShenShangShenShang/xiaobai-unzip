@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -33,12 +34,17 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -53,12 +59,29 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK = 2001;
     private static final int REQ_COMP_FILES = 2002;
     private static final int REQ_COMP_TREE = 2003;
+    private static final int REQ_IMPORT_PWD = 2004;
     private static final int MAX_DEPTH = 5;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private PasswordBook pwdBook;
     private OutputHistory outHistory;
+    private OutputSettings outSettings;
+
+    // 输出目录（解压页 / 压缩页各自独立）
+    private EditText unzipDefaultEdit, unzipThisEdit, compressDefaultEdit, compressThisEdit;
+    private CheckBox chkVerifyUnzip, chkDelUnzip, chkVerifyZip, chkDelZip, chkSumZip;
+    private EditText compThreadsInput;
+    private int maxCompressThreads;
+    private int compThreads;
+    private String lastVerifyNote = "";
+    private AlertDialog pwdDialog;
+    private boolean reopenPwdAfterImport = false;
+
+    // 压缩素材来源（校验通过后删除源文件用）
+    private final List<Uri> compSourceUris = new ArrayList<>();
+    private final List<Uri> compTreeUris = new ArrayList<>();
+    private final List<File> compLocalRoots = new ArrayList<>();
 
     // 界面
     private LinearLayout permissionCard;
@@ -115,6 +138,9 @@ public class MainActivity extends Activity {
         pwdBook = new PasswordBook(this);
         pwdBook.ensureSeed("shenshangNB", "默认密码");
         outHistory = new OutputHistory(this);
+        outSettings = new OutputSettings(this);
+        maxCompressThreads = CompressEngine.maxThreads();
+        compThreads = CompressEngine.defaultThreads();
         outSubDir = getPreferences(MODE_PRIVATE).getString("outSub", "小白解压");
         buildUi();
         consumeIncoming(getIntent());
@@ -182,6 +208,7 @@ public class MainActivity extends Activity {
                     startQueue(list);
                 } else {
                     compItems.addAll(CompressEngine.fromUris(this, list));
+                    compSourceUris.addAll(list);
                     refreshCompSrc();
                     toast("这不是压缩包，已经放进打包列表");
                     showCompressSheet();
@@ -317,6 +344,9 @@ public class MainActivity extends Activity {
         hint.setLineSpacing(UiKit.dp(this, 3), 1.1f);
         hint.setPadding(0, UiKit.dp(this, 12), 0, 0);
         root.addView(hint);
+
+        // 解压页自己的目录与校验选项（不放设置里，和电脑版一致）
+        root.addView(buildUnzipOptions(), cardLp());
 
         // 任务卡
         taskCard = buildCard(UiKit.CARD_BG, UiKit.BORDER);
@@ -479,7 +509,7 @@ public class MainActivity extends Activity {
         TextView btnPwd = toolButton("密码本");
         btnPwd.setOnClickListener(v -> showPwdBook());
         TextView btnOut = toolButton("输出目录");
-        btnOut.setOnClickListener(v -> openDir(currentOutDir()));
+        btnOut.setOnClickListener(v -> openDir(outSettings.resolveUnzipDir("", null)));
         TextView btnAbout = toolButton("关于");
         btnAbout.setOnClickListener(v -> showAbout());
         LinearLayout.LayoutParams one = new LinearLayout.LayoutParams(0,
@@ -497,6 +527,183 @@ public class MainActivity extends Activity {
         bottom.addView(btnAbout, three);
         setContentView(shell);
         updateHistoryBar();
+    }
+
+    private LinearLayout buildUnzipOptions() {
+        LinearLayout card = buildCard(UiKit.CARD_BG, UiKit.BORDER);
+
+        card.addView(label("默认解压目录"));
+        unzipDefaultEdit = new EditText(this);
+        unzipDefaultEdit.setSingleLine(true);
+        unzipDefaultEdit.setTextSize(12);
+        unzipDefaultEdit.setText(outSettings.getUnzipDefault());
+        TextView pickDef = UiKit.smallButton(this, "选择");
+        pickDef.setOnClickListener(v -> chooseDirectory(startDir(unzipDefaultEdit.getText().toString()), f -> {
+            unzipDefaultEdit.setText(f.getAbsolutePath());
+            outSettings.setUnzipDefault(f.getAbsolutePath());
+            toast("已设置默认解压目录");
+        }));
+        TextView clearDef = UiKit.smallButton(this, "清除");
+        clearDef.setOnClickListener(v -> {
+            unzipDefaultEdit.setText("");
+            outSettings.clearUnzipDefault();
+            toast("已清除，解压时优先放到压缩包旁边");
+        });
+        card.addView(editWithButtons(unzipDefaultEdit, pickDef, clearDef));
+
+        card.addView(labelWithTop("本次解压到"));
+        unzipThisEdit = new EditText(this);
+        unzipThisEdit.setSingleLine(true);
+        unzipThisEdit.setTextSize(12);
+        unzipThisEdit.setHint("留空使用默认目录");
+        TextView pickThis = UiKit.smallButton(this, "选择");
+        pickThis.setOnClickListener(v -> chooseDirectory(startDir(unzipThisEdit.getText().toString()), f -> {
+            thisUnzipDirText = f.getAbsolutePath();
+            unzipThisEdit.setText(f.getAbsolutePath());
+        }));
+        card.addView(editWithButtons(unzipThisEdit, pickThis, null));
+
+        chkVerifyUnzip = new CheckBox(this);
+        chkVerifyUnzip.setText("解压后校验");
+        chkVerifyUnzip.setTextSize(13);
+        chkVerifyUnzip.setTextColor(UiKit.TEXT);
+        card.addView(chkVerifyUnzip, topLp(8));
+
+        chkDelUnzip = new CheckBox(this);
+        chkDelUnzip.setText("校验通过后删除原压缩包");
+        chkDelUnzip.setTextSize(13);
+        chkDelUnzip.setTextColor(UiKit.TEXT);
+        chkDelUnzip.setOnCheckedChangeListener((b, checked) -> {
+            if (checked && chkVerifyUnzip != null) chkVerifyUnzip.setChecked(true);
+        });
+        card.addView(chkDelUnzip, topLp(2));
+        return card;
+    }
+
+    /** 本次目录输入框内存副本，避免界面重建后丢；真正读取仍以输入框为准。 */
+    private String thisUnzipDirText = "";
+    private String thisCompressDirText = "";
+
+    private LinearLayout editWithButtons(EditText edit, TextView btn1, TextView btn2) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(edit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp1.leftMargin = UiKit.dp(this, 6);
+        row.addView(btn1, lp1);
+        if (btn2 != null) {
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp2.leftMargin = UiKit.dp(this, 4);
+            row.addView(btn2, lp2);
+        }
+        return row;
+    }
+
+    private LinearLayout.LayoutParams topLp(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = UiKit.dp(this, topDp);
+        return lp;
+    }
+
+    private File startDir(String text) {
+        if (text != null && !text.trim().isEmpty()) {
+            File f = new File(text.trim());
+            if (f.isDirectory()) return f;
+        }
+        File fb = OutputSettings.fallbackBase();
+        if (fb.isDirectory()) return fb;
+        File ext = Environment.getExternalStorageDirectory();
+        if (ext != null && ext.isDirectory()) return ext;
+        File own = getExternalFilesDir(null);
+        return own == null ? new File("/") : own;
+    }
+
+    /** 选目录：直接列文件夹，避免系统 SAF 把路径藏起来；需要「所有文件访问」权限才可写。 */
+    private void chooseDirectory(File start, Consumer<File> onPick) {
+        final File[] cur = {start != null && start.isDirectory() ? start : startDir(null)};
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = UiKit.dp(this, 16);
+        box.setPadding(p, UiKit.dp(this, 8), p, 0);
+
+        TextView pathTv = new TextView(this);
+        pathTv.setTextSize(12);
+        pathTv.setTextColor(UiKit.TEXT_SUB);
+        pathTv.setSingleLine(false);
+        box.addView(pathTv);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(list);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 280));
+        slp.topMargin = UiKit.dp(this, 8);
+        box.addView(sv, slp);
+
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> {
+            pathTv.setText(cur[0].getAbsolutePath());
+            list.removeAllViews();
+            File[] kids = cur[0].listFiles();
+            List<File> dirs = new ArrayList<>();
+            if (kids != null) for (File k : kids) if (k.isDirectory()) dirs.add(k);
+            Collections.sort(dirs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+            if (dirs.isEmpty()) {
+                TextView empty = new TextView(this);
+                empty.setText("（没有子文件夹）");
+                empty.setTextSize(12);
+                empty.setTextColor(UiKit.TEXT_SUB);
+                empty.setPadding(0, UiKit.dp(this, 10), 0, UiKit.dp(this, 10));
+                list.addView(empty);
+            } else {
+                for (File d : dirs) {
+                    TextView row = new TextView(this);
+                    row.setText("📁 " + d.getName());
+                    row.setTextSize(13);
+                    row.setTextColor(UiKit.TEXT);
+                    row.setPadding(UiKit.dp(this, 8), UiKit.dp(this, 10),
+                            UiKit.dp(this, 8), UiKit.dp(this, 10));
+                    row.setBackground(UiKit.round(0xFFF5F7FA, UiKit.dp(this, 8)));
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.bottomMargin = UiKit.dp(this, 4);
+                    row.setOnClickListener(v -> { cur[0] = d; refresh[0].run(); });
+                    list.addView(row, rlp);
+                }
+            }
+        };
+        refresh[0].run();
+
+        final AlertDialog[] holder = new AlertDialog[1];
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("选择目录")
+                .setView(box)
+                .setPositiveButton("选择当前目录", null)
+                .setNeutralButton("上一级", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.setOnShowListener(d -> {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                File dir = cur[0];
+                if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                if (!dir.isDirectory()) { toast("这个路径不是文件夹"); return; }
+                if (!dir.canWrite()) { toast("这个目录不可写，请先开启「所有文件访问」权限"); return; }
+                holder[0] = dlg;
+                dlg.dismiss();
+                onPick.accept(dir);
+            });
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                File parent = cur[0].getParentFile();
+                if (parent != null && parent.isDirectory()) { cur[0] = parent; refresh[0].run(); }
+            });
+        });
+        dlg.show();
     }
 
     private TextView toolButton(String text) {
@@ -668,7 +875,13 @@ public class MainActivity extends Activity {
         TextView btnAddD = UiKit.smallButton(this, "添加文件夹");
         btnAddD.setOnClickListener(v -> pickCompFolder());
         TextView btnClr = UiKit.smallButton(this, "清空");
-        btnClr.setOnClickListener(v -> { compItems.clear(); refreshCompSrc(); });
+        btnClr.setOnClickListener(v -> {
+            compItems.clear();
+            compSourceUris.clear();
+            compTreeUris.clear();
+            compLocalRoots.clear();
+            refreshCompSrc();
+        });
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         slp.rightMargin = UiKit.dp(this, 8);
@@ -694,12 +907,39 @@ public class MainActivity extends Activity {
         compLayerRow = new LinearLayout(this);
         box.addView(compLayerRow);
 
-        box.addView(labelWithTop("密码（可选，只有 7Z 支持）"));
+        box.addView(labelWithTop("线程（默认 N-1，最高 N-1）"));
+        compThreadsInput = new EditText(this);
+        compThreadsInput.setSingleLine(true);
+        compThreadsInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        compThreadsInput.setTextSize(13);
+        compThreadsInput.setText(String.valueOf(compThreads));
+        compThreadsInput.setHint("1 - " + maxCompressThreads);
+        box.addView(compThreadsInput);
+        TextView threadHint = new TextView(this);
+        threadHint.setText("当前 CPU 可用 " + Runtime.getRuntime().availableProcessors()
+                + " 线程；默认与最高都是 " + maxCompressThreads + "（N-1）");
+        threadHint.setTextSize(11);
+        threadHint.setTextColor(UiKit.TEXT_SUB);
+        threadHint.setPadding(0, UiKit.dp(this, 3), 0, 0);
+        box.addView(threadHint);
+
+        box.addView(labelWithTop("密码（可选，7Z 支持头部加密）"));
+        LinearLayout pwdRow = new LinearLayout(this);
+        pwdRow.setOrientation(LinearLayout.HORIZONTAL);
+        pwdRow.setGravity(Gravity.CENTER_VERTICAL);
         compPwdInput = new EditText(this);
         compPwdInput.setHint("不加密就留空");
         compPwdInput.setSingleLine(true);
         compPwdInput.setTextSize(13);
-        box.addView(compPwdInput);
+        pwdRow.addView(compPwdInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView pickPwd = UiKit.smallButton(this, "密码本");
+        pickPwd.setOnClickListener(v -> showCompressPwdPick());
+        LinearLayout.LayoutParams pplp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pplp.leftMargin = UiKit.dp(this, 6);
+        pwdRow.addView(pickPwd, pplp);
+        box.addView(pwdRow);
 
         box.addView(labelWithTop("文件名"));
         compNameInput = new EditText(this);
@@ -711,6 +951,59 @@ public class MainActivity extends Activity {
             compNameInput.setText("压缩包_" + stamp);
         }
         box.addView(compNameInput);
+
+        box.addView(labelWithTop("默认压缩目录"));
+        compressDefaultEdit = new EditText(this);
+        compressDefaultEdit.setSingleLine(true);
+        compressDefaultEdit.setTextSize(12);
+        compressDefaultEdit.setText(outSettings.getCompressDefault());
+        TextView pickDef = UiKit.smallButton(this, "选择");
+        pickDef.setOnClickListener(v -> chooseDirectory(startDir(compressDefaultEdit.getText().toString()), f -> {
+            compressDefaultEdit.setText(f.getAbsolutePath());
+            outSettings.setCompressDefault(f.getAbsolutePath());
+            toast("已设置默认压缩目录");
+        }));
+        TextView clearDef = UiKit.smallButton(this, "清除");
+        clearDef.setOnClickListener(v -> {
+            compressDefaultEdit.setText("");
+            outSettings.clearCompressDefault();
+            toast("已清除默认压缩目录");
+        });
+        box.addView(editWithButtons(compressDefaultEdit, pickDef, clearDef));
+
+        box.addView(labelWithTop("本次压缩到"));
+        compressThisEdit = new EditText(this);
+        compressThisEdit.setSingleLine(true);
+        compressThisEdit.setTextSize(12);
+        compressThisEdit.setHint("留空使用默认目录");
+        compressThisEdit.setText(thisCompressDirText);
+        TextView pickThis = UiKit.smallButton(this, "选择");
+        pickThis.setOnClickListener(v -> chooseDirectory(startDir(compressThisEdit.getText().toString()), f -> {
+            thisCompressDirText = f.getAbsolutePath();
+            compressThisEdit.setText(f.getAbsolutePath());
+        }));
+        box.addView(editWithButtons(compressThisEdit, pickThis, null));
+
+        chkVerifyZip = new CheckBox(this);
+        chkVerifyZip.setText("压缩后校验");
+        chkVerifyZip.setTextSize(13);
+        chkVerifyZip.setTextColor(UiKit.TEXT);
+        box.addView(chkVerifyZip, topLp(10));
+
+        chkDelZip = new CheckBox(this);
+        chkDelZip.setText("校验通过后删除源文件");
+        chkDelZip.setTextSize(13);
+        chkDelZip.setTextColor(UiKit.TEXT);
+        chkDelZip.setOnCheckedChangeListener((b, checked) -> {
+            if (checked && chkVerifyZip != null) chkVerifyZip.setChecked(true);
+        });
+        box.addView(chkDelZip, topLp(2));
+
+        chkSumZip = new CheckBox(this);
+        chkSumZip.setText("生成校验文件（.sha256 + 拖我校验.bat）");
+        chkSumZip.setTextSize(13);
+        chkSumZip.setTextColor(UiKit.TEXT);
+        box.addView(chkSumZip, topLp(2));
 
         LinearLayout actRow = new LinearLayout(this);
         actRow.setGravity(Gravity.END);
@@ -932,31 +1225,124 @@ public class MainActivity extends Activity {
         catch (Exception e) { toast("没有找到文件夹选择器"); }
     }
 
+    private void showCompressPwdPick() {
+        List<PasswordBook.Item> items = pwdBook.load();
+        if (items.isEmpty()) { toast("密码本还是空的"); return; }
+        String[] labels = new String[items.size()];
+        for (int i = 0; i < items.size(); i++) {
+            PasswordBook.Item it = items.get(i);
+            labels[i] = it.pwd + (it.note == null || it.note.isEmpty() ? "" : "  ·  " + it.note);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("从密码本选密码")
+                .setItems(labels, (d, w) -> {
+                    if (compPwdInput != null) compPwdInput.setText(items.get(w).pwd);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private int chosenCompressThreads() {
+        int n = maxCompressThreads;
+        if (compThreadsInput != null) {
+            try { n = Integer.parseInt(compThreadsInput.getText().toString().trim()); }
+            catch (Exception ignored) { n = maxCompressThreads; }
+            n = CompressEngine.clampThreads(n, maxCompressThreads);
+            compThreadsInput.setText(String.valueOf(n));
+        } else {
+            n = CompressEngine.clampThreads(compThreads, maxCompressThreads);
+        }
+        compThreads = n;
+        return n;
+    }
+
+    private void saveCompressDefaultField() {
+        if (compressDefaultEdit != null && outSettings != null) {
+            outSettings.setCompressDefault(compressDefaultEdit.getText().toString());
+        }
+    }
+
+    private File resolveCompressOutDir() {
+        saveCompressDefaultField();
+        String thisTime = compressThisEdit == null ? thisCompressDirText
+                : compressThisEdit.getText().toString().trim();
+        thisCompressDirText = thisTime;
+        File dir = outSettings.resolveCompressDir(thisTime);
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return dir;
+    }
+
     private void startCompressFromSheet() {
         if (compItems.isEmpty()) { toast("先添加要压缩的文件或文件夹"); return; }
         String pwd = compPwdInput == null ? "" : compPwdInput.getText().toString();
-        if ("zip".equals(compFormat) && !pwd.isEmpty()) {
-            toast("ZIP 设不了密码，选 7Z 格式，或把密码清空");
-            return;
-        }
         String name = compNameInput == null ? "" : compNameInput.getText().toString().trim();
         if (name.isEmpty()) name = "压缩包";
-        final String base = name;
-        final String fmt = compFormat;
-        final int lv = compLevel;
-        final long vol = (compVolCount > 0 && compLayers > 1) ? 0 : compVolume;
-        final String pw = pwd;
-        final int layers = compLayers;
-        if (layers > 1 && compVolume > 0) {
-            toast("嵌套压缩要整包再套一层，分卷已关掉");
+        int layers;
+        try { layers = Integer.parseInt(String.valueOf(compLayers)); }
+        catch (Exception e) { layers = 1; }
+        layers = Math.max(1, Math.min(layers, MAX_DEPTH));
+        int threads = chosenCompressThreads();
+        File outDir = resolveCompressOutDir();
+
+        long vol = compVolume;
+        if (compVolCount > 0) {
+            long total = 0;
+            for (CompressEngine.Item it : compItems) if (it.size > 0) total += it.size;
+            if (total > 0) {
+                long kb = Math.max(1, (long) Math.ceil(total / (double) compVolCount / 1024d));
+                vol = kb * 1024L;
+            }
         }
+        if (layers > 1 && vol > 0) {
+            toast("嵌套压缩要整包再套一层，分卷已关掉");
+            vol = 0;
+        }
+        final String base = name, fmt = compFormat, pw = pwd;
+        final int lv = compLevel, ly = layers, th = threads;
+        final long volume = vol;
         final List<CompressEngine.Item> items = new ArrayList<>(compItems);
+        final boolean doVerify = chkVerifyZip != null && chkVerifyZip.isChecked();
+        final boolean doDelete = chkDelZip != null && chkDelZip.isChecked();
+        final boolean doSum = chkSumZip != null && chkSumZip.isChecked();
+        final List<Uri> srcUris = new ArrayList<>(compSourceUris);
+        final List<Uri> treeUris = new ArrayList<>(compTreeUris);
+        final List<File> localRoots = new ArrayList<>(compLocalRoots);
         if (compDialog != null) compDialog.dismiss();
-        startCompress(base, fmt, lv, (layers > 1 ? 0 : vol), pw, items, layers);
+
+        if (doDelete) {
+            StringBuilder names = new StringBuilder();
+            for (int i = 0; i < Math.min(items.size(), 8); i++) {
+                if (i > 0) names.append("\n");
+                names.append("  ").append(items.get(i).arcName);
+            }
+            if (items.size() > 8) names.append("\n  …等共 ").append(items.size()).append(" 项");
+            new AlertDialog.Builder(this)
+                    .setTitle("确认删除源文件")
+                    .setMessage("只有校验通过才会删除这些源文件：\n" + names + "\n\n继续吗？")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("继续", (d, w) -> startCompress(
+                            base, fmt, lv, volume, pw, items, ly, th, outDir,
+                            doVerify, doDelete, doSum, srcUris, treeUris, localRoots))
+                    .show();
+            return;
+        }
+        startCompress(base, fmt, lv, volume, pw, items, ly, th, outDir,
+                doVerify, doDelete, doSum, srcUris, treeUris, localRoots);
     }
 
     private void startCompress(String base, String fmt, int lv, long vol, String pwd,
                                List<CompressEngine.Item> items, int layers) {
+        startCompress(base, fmt, lv, vol, pwd, items, layers, compThreads,
+                resolveCompressOutDir(), false, false, false,
+                new ArrayList<>(compSourceUris), new ArrayList<>(compTreeUris),
+                new ArrayList<>(compLocalRoots));
+    }
+
+    private void startCompress(String base, String fmt, int lv, long vol, String pwd,
+                               List<CompressEngine.Item> items, int layers, int threads, File outDir,
+                               boolean verifyZip, boolean deleteSrc, boolean mkSum,
+                               List<Uri> sourceUris, List<Uri> treeUris, List<File> localRoots) {
         if (worker != null && worker.isAlive()) {
             cancelled = true;
             try { worker.join(1200); } catch (InterruptedException ignored) { }
@@ -971,10 +1357,17 @@ public class MainActivity extends Activity {
         tvTaskName.setText(base + "." + fmt);
         tvTaskMeta.setText(items.size() + " 项 · " + CompressEngine.levelName(lv)
                 + (vol > 0 ? " · 分卷 " + Util.size(vol) : "")
+                + " · 线程 " + threads
                 + (pwd.isEmpty() ? "" : " · 加密"));
         tvEntryLabel.setText("准备中…");
+        lastVerifyNote = "";
 
-        final File outDir = outRoot();
+        final File outDirF = outDir;
+        final int threadsF = threads;
+        final boolean verifyF = verifyZip, deleteF = deleteSrc, sumF = mkSum;
+        final List<Uri> srcUrisF = new ArrayList<>(sourceUris);
+        final List<Uri> treeUrisF = new ArrayList<>(treeUris);
+        final List<File> localRootsF = new ArrayList<>(localRoots);
         final long t0 = System.currentTimeMillis();
         worker = new Thread(() -> {
             CompressEngine.Options o = new CompressEngine.Options();
@@ -982,8 +1375,9 @@ public class MainActivity extends Activity {
             o.level = lv;
             o.volumeBytes = vol;
             o.password = pwd;
-            o.outDir = outDir;
+            o.outDir = outDirF;
             o.baseName = base;
+            o.threads = threadsF;
 
             long[] lastUi = {0};
             CompressEngine.Cb cb = new CompressEngine.Cb() {
@@ -1011,26 +1405,77 @@ public class MainActivity extends Activity {
                 post(() -> appendLog("第 " + curL + " 层：把 " + src.getName() + " 再压一层"));
                 List<CompressEngine.Item> one = new ArrayList<>();
                 one.add(new CompressEngine.Item(src.getName(), src.length(),
-                        () -> new java.io.FileInputStream(src)));
+                        () -> new java.io.FileInputStream(src), src, null));
                 CompressEngine.Options o2 = new CompressEngine.Options();
                 o2.format = fmt;
                 o2.level = lv;
                 o2.volumeBytes = 0;          // 嵌套时强制不分卷
                 o2.password = pwd;
-                o2.outDir = outDir;
+                o2.outDir = outDirF;
                 o2.baseName = base + "_层" + L;
+                o2.threads = threadsF;
                 CompressEngine.Result r2 = CompressEngine.compress(MainActivity.this, o2, one, cb);
-                if (r2.code != CompressEngine.OK) break;
+                if (r2.code != CompressEngine.OK) { fin = r2; break; }
                 src.delete();
                 fin = r2;
             }
+
+            StringBuilder extra = new StringBuilder();
+            boolean verifiedOk = false;
+            if (fin.code == CompressEngine.OK && verifyF) {
+                post(() -> appendLog("开始校验压缩包…"));
+                File target = fin.outFiles.isEmpty() ? null : fin.outFiles.get(0);
+                VerifyEngine.Result vr = VerifyEngine.verifyCompressed(MainActivity.this, target, pwd);
+                verifiedOk = vr.ok;
+                extra.append(vr.ok ? "\n\n【校验通过】" : "\n\n【校验失败】").append(vr.message);
+                final boolean ok = vr.ok;
+                final String msg = vr.message;
+                post(() -> appendLog((ok ? "压缩包校验通过：" : "压缩包校验失败：") + msg));
+            }
+            if (fin.code == CompressEngine.OK && sumF) {
+                String note = writeChecksumFiles(fin.outFiles);
+                extra.append(note);
+            }
+            if (fin.code == CompressEngine.OK && deleteF) {
+                if (verifiedOk) {
+                    DeleteStats ds = deletePickedSources(srcUrisF, treeUrisF, localRootsF);
+                    extra.append("\n\n已删除源文件 ").append(ds.deleted).append(" 个");
+                    if (!ds.failed.isEmpty()) {
+                        extra.append("，").append(ds.failed.size()).append(" 个删不掉：");
+                        for (int i = 0; i < Math.min(5, ds.failed.size()); i++) {
+                            extra.append("\n").append(ds.failed.get(i));
+                        }
+                    }
+                    final int del = ds.deleted;
+                    post(() -> appendLog("校验通过，已删除源文件 " + del + " 个"));
+                    if (ds.deleted > 0) {
+                        post(() -> {
+                            compItems.clear();
+                            compSourceUris.clear();
+                            compTreeUris.clear();
+                            compLocalRoots.clear();
+                            refreshCompSrc();
+                        });
+                    }
+                } else {
+                    extra.append("\n\n校验未通过，源文件已保留");
+                    post(() -> appendLog("校验未通过，已跳过删除源文件"));
+                }
+            }
             final CompressEngine.Result done = fin;
-            post(() -> finishCompress(done, base, fmt, outDir, System.currentTimeMillis() - t0));
+            final String notes = extra.toString();
+            post(() -> finishCompress(done, base, fmt, outDirF,
+                    System.currentTimeMillis() - t0, notes));
         }, "lvxia-zip");
         worker.start();
     }
 
     private void finishCompress(CompressEngine.Result r, String base, String fmt, File outDir, long ms) {
+        finishCompress(r, base, fmt, outDir, ms, "");
+    }
+
+    private void finishCompress(CompressEngine.Result r, String base, String fmt, File outDir,
+                                long ms, String notes) {
         btnCancel.setVisibility(View.GONE);
         barTotal.setProgress(1f);
         barFile.setProgress(1f);
@@ -1051,17 +1496,18 @@ public class MainActivity extends Activity {
             }
             tvResultTitle.setText("压缩完成");
             tvResultTitle.setTextColor(UiKit.GREEN);
-            tvResultPath.setText(String.format(Locale.US, "%s · %d 项 · %s · %d 个文件 · 用时 %s\n%s",
+            tvResultPath.setText(String.format(Locale.US, "%s · %d 项 · %s · %d 个文件 · 用时 %s\n%s%s",
                     base, r.files, Util.size(size), r.outFiles.size(), Util.time(ms),
-                    outDir.getAbsolutePath()));
+                    outDir.getAbsolutePath(), notes == null ? "" : notes));
             appendLog("✓ 压缩完成：" + TextUtils.join("、", names));
+            if (notes != null && !notes.isEmpty()) appendLog(notes.trim());
             tvTaskMeta.setText("完成");
             OutputHistory.Record rec = OutputHistory.compress(base + "." + fmt, r.outFiles, size);
             if (rec != null) {
                 outHistory.add(rec);
                 refreshHistoryIfVisible();
             }
-            showCompressDoneDialog(base, r.outFiles, size, outDir);
+            showCompressDoneDialog(base, r.outFiles, size, outDir, notes);
         } else if (r.code == CompressEngine.ERR_CANCELLED) {
             tvResultTitle.setText("已取消");
             tvResultTitle.setTextColor(UiKit.TEXT_SUB);
@@ -1078,17 +1524,157 @@ public class MainActivity extends Activity {
 
     /** 压缩成功后的结果弹窗：确认 = 关掉什么都不动；分享 = 直接发给别的 App。 */
     private void showCompressDoneDialog(String base, List<File> files, long size, File outDir) {
+        showCompressDoneDialog(base, files, size, outDir, "");
+    }
+
+    private void showCompressDoneDialog(String base, List<File> files, long size, File outDir,
+                                        String notes) {
         if (isFinishing() || files == null || files.isEmpty()) return;
         String name = files.size() == 1 ? files.get(0).getName() : base + "（" + files.size() + " 个分卷）";
         new AlertDialog.Builder(this)
                 .setTitle("压缩完成")
-                .setMessage(name + " · " + Util.size(size) + "\n\n" + outDir.getAbsolutePath())
+                .setMessage(name + " · " + Util.size(size) + "\n\n" + outDir.getAbsolutePath()
+                        + (notes == null ? "" : notes))
                 .setNegativeButton("确认", null)
                 .setPositiveButton("分享", (d, w) -> shareFiles(files))
                 .show();
     }
 
     // ============================================================ 输出目录
+
+    private void saveUnzipDefaultField() {
+        if (unzipDefaultEdit != null && outSettings != null) {
+            outSettings.setUnzipDefault(unzipDefaultEdit.getText().toString());
+        }
+    }
+
+    private File realFileOf(Uri uri) {
+        if (uri != null && "file".equals(uri.getScheme())) {
+            String p = uri.getPath();
+            if (p != null && !p.isEmpty()) return new File(p);
+        }
+        return null;
+    }
+
+    private String thisUnzipDir() {
+        return unzipThisEdit == null ? thisUnzipDirText
+                : unzipThisEdit.getText().toString().trim();
+    }
+
+    private File resolveUnzipOutDir(Uri uri, String thisTimeDir) {
+        String thisTime = thisTimeDir == null ? "" : thisTimeDir.trim();
+        File base = outSettings.resolveUnzipDir(thisTime, realFileOf(uri));
+        //noinspection ResultOfMethodCallIgnored
+        base.mkdirs();
+        return base;
+    }
+
+    private VerifyEngine.Result verifyExtractedSource(Uri uri, String pwd, File outDir, int depth) {
+        ParcelFileDescriptor hold = null;
+        try {
+            String path;
+            if ("file".equals(uri.getScheme())) {
+                path = uri.getPath();
+            } else {
+                hold = getContentResolver().openFileDescriptor(uri, "r");
+                if (hold == null) return new VerifyEngine.Result(false, "打不开原压缩包，没法校验");
+                path = "/proc/" + android.os.Process.myPid() + "/fd/" + hold.getFd();
+            }
+            return VerifyEngine.verifyExtracted(this, path, pwd, outDir, depth, new CbImpl());
+        } catch (Throwable t) {
+            return new VerifyEngine.Result(false, "校验出错：" + t.getMessage());
+        } finally {
+            if (hold != null) try { hold.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private boolean deleteSourceUri(Uri uri) {
+        if (uri == null) return false;
+        if ("file".equals(uri.getScheme())) {
+            File f = new File(uri.getPath());
+            return !f.exists() || Util.deleteQuietBool(f);
+        }
+        try {
+            return DocumentsContract.deleteDocument(getContentResolver(), uri);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static class DeleteStats {
+        int deleted = 0;
+        final List<String> failed = new ArrayList<>();
+    }
+
+    private DeleteStats deletePickedSources(List<Uri> sourceUris, List<Uri> treeUris,
+                                            List<File> localRoots) {
+        DeleteStats st = new DeleteStats();
+        for (Uri tree : treeUris) {
+            if (deleteSourceUri(tree)) st.deleted++;
+            else st.failed.add("文件夹：" + tree.getLastPathSegment());
+        }
+        for (Uri u : sourceUris) {
+            if (deleteSourceUri(u)) st.deleted++;
+            else if (u != null) st.failed.add(String.valueOf(u.getLastPathSegment()));
+        }
+        for (File f : localRoots) {
+            if (Util.deleteQuietBool(f)) st.deleted++;
+            else st.failed.add(f.getName());
+        }
+        return st;
+    }
+
+    private String checksumBaseName(String fileName) {
+        String base = fileName == null ? "archive" : fileName;
+        if (base.matches(".*\\.\\d{3}$")) base = base.substring(0, base.length() - 4);
+        int dot = base.lastIndexOf('.');
+        if (dot > 0) base = base.substring(0, dot);
+        if (base.isEmpty()) base = "archive";
+        return base;
+    }
+
+    /** 生成 .sha256（每个文件一行）和「拖我校验.bat」，返回给结果弹窗的文字。 */
+    private String writeChecksumFiles(List<File> files) {
+        if (files == null || files.isEmpty()) return "";
+        File dir = files.get(0).getParentFile();
+        if (dir == null) return "";
+        StringBuilder lines = new StringBuilder();
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            try {
+                final String fn = f.getName();
+                post(() -> appendLog("计算校验值：" + fn + " …"));
+                lines.append(Util.sha256(f)).append("  ").append(f.getName()).append("\n");
+            } catch (Throwable t) {
+                final String em = t.getMessage() == null ? t.toString() : t.getMessage();
+                post(() -> appendLog("算不出校验值：" + em));
+            }
+        }
+        if (lines.length() == 0) return "";
+        String sumName = checksumBaseName(files.get(0).getName()) + ".sha256";
+        File sum = new File(dir, sumName);
+        try {
+            Util.writeText(sum, lines.toString(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            final String em = t.getMessage() == null ? t.toString() : t.getMessage();
+            post(() -> appendLog("校验文件写不出来：" + em));
+            return "";
+        }
+        File bat = new File(dir, "拖我校验.bat");
+        boolean batOk = bat.exists();
+        if (!batOk) {
+            try {
+                Charset gbk;
+                try { gbk = Charset.forName("GBK"); } catch (Throwable t) { gbk = StandardCharsets.UTF_8; }
+                Util.writeText(bat, Util.DRAG_VERIFY_BAT, gbk);
+                batOk = true;
+            } catch (Throwable t) {
+                final String em = t.getMessage() == null ? t.toString() : t.getMessage();
+                post(() -> appendLog("校验脚本写不出来：" + em));
+            }
+        }
+        return "\n\n校验文件：" + sumName + (batOk ? "，拖我校验.bat" : "");
+    }
 
     private File currentOutDir() {
         if (hasStorageAccess()) {
@@ -1122,8 +1708,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null) return;
+        if (resultCode != RESULT_OK || data == null) {
+            if (requestCode == REQ_IMPORT_PWD) reopenPwdAfterImport = false;
+            return;
+        }
 
+        if (requestCode == REQ_IMPORT_PWD) {
+            importPasswordTxt(data.getData());
+            return;
+        }
         if (requestCode == REQ_COMP_FILES) {
             List<Uri> uris = new ArrayList<>();
             if (data.getClipData() != null) {
@@ -1133,8 +1726,8 @@ public class MainActivity extends Activity {
                 uris.add(data.getData());
             }
             for (Uri u : uris) {
-                try { getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
-                catch (Exception ignored) { }
+                takeReadWrite(u, false);
+                compSourceUris.add(u);
             }
             compItems.addAll(CompressEngine.fromUris(this, uris));
             refreshCompSrc();
@@ -1142,8 +1735,8 @@ public class MainActivity extends Activity {
         }
         if (requestCode == REQ_COMP_TREE) {
             final Uri tree = data.getData();
-            try { getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
-            catch (Exception ignored) { }
+            takeReadWrite(tree, true);
+            compTreeUris.add(tree);
             toast("正在读取文件夹…");
             new Thread(() -> {
                 try {
@@ -1172,15 +1765,41 @@ public class MainActivity extends Activity {
         if (uris.isEmpty()) return;
 
         for (Uri u : uris) {
-            try { getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
-            catch (Exception ignored) { }
+            takeReadWrite(u, false);
         }
         startQueue(uris);
+    }
+
+    private void takeReadWrite(Uri uri, boolean tree) {
+        if (uri == null) return;
+        try {
+            getContentResolver().takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (Throwable ignored) {
+            try {
+                getContentResolver().takePersistableUriPermission(uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Throwable ignored2) { }
+        }
     }
 
     // ============================================================ 主流程
 
     private void startQueue(List<Uri> uris) {
+        saveUnzipDefaultField();
+        if (chkDelUnzip != null && chkDelUnzip.isChecked()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("确认删除")
+                    .setMessage("只有校验通过才会删除原压缩包，未通过会保留。\n\n继续吗？")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("继续", (d, w) -> startQueueInternal(uris))
+                    .show();
+            return;
+        }
+        startQueueInternal(uris);
+    }
+
+    private void startQueueInternal(List<Uri> uris) {
         if (worker != null && worker.isAlive()) {
             cancelled = true;
             try { worker.join(1200); } catch (InterruptedException ignored) { }
@@ -1196,13 +1815,15 @@ public class MainActivity extends Activity {
         tvLog.setText("");
         btnCancel.setVisibility(View.VISIBLE);
 
+        final String dirSnap = thisUnzipDir();
+        thisUnzipDirText = dirSnap;
         worker = new Thread(() -> {
             for (int idx = 0; idx < uris.size(); idx++) {
                 if (cancelled) break;
                 Uri u = uris.get(idx);
                 String name = displayName(u);
                 postTaskName(name, (idx + 1) + "/" + uris.size());
-                runOne(u, name);
+                runOne(u, name, dirSnap);
             }
             post(() -> {
                 btnCancel.setVisibility(View.GONE);
@@ -1230,14 +1851,15 @@ public class MainActivity extends Activity {
             throws Exception {
         String lower = name == null ? "" : name.toLowerCase(Locale.US);
         boolean is7z = lower.endsWith(".7z") || Util.isSplitFirst(name);
+        boolean isRar = lower.endsWith(".rar") || Util.isSplitFirst(name);
         boolean isTarGz = lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
         ArchiveEngine.Info info;
         try {
             info = ArchiveEngine.probe(src, pwds);
         } catch (Throwable t) {
-            if (!is7z && !isTarGz) throw t;
+            if (!is7z && !isRar && !isTarGz) throw t;
             info = null;
-            post(() -> appendLog("没读到包头（" + t.getMessage() + "），交给 Java 引擎自己判断"));
+            post(() -> appendLog("没读到包头（" + t.getMessage() + "），交给 Java / 7-Zip 引擎自己判断"));
         }
         if (info != null && info.code == ArchiveEngine.OK) return info;
         if (isTarGz && (info == null || info.code != ArchiveEngine.ERR_PASSWORD)) {
@@ -1251,8 +1873,9 @@ public class MainActivity extends Activity {
             fresh.encrypted = false;
             return fresh;
         }
-        if (!is7z) return info;
-        post(() -> appendLog("探测结果不确定，.7z 交给 Java 引擎自己判断"));
+        if (!is7z && !isRar) return info;
+        post(() -> appendLog("探测结果不确定，"
+                + (isRar ? "RAR" : ".7z") + " 交给对应引擎自己判断"));
         ArchiveEngine.Info fresh = new ArchiveEngine.Info();
         fresh.code = ArchiveEngine.OK;
         fresh.entries = 0;
@@ -1261,7 +1884,7 @@ public class MainActivity extends Activity {
         return fresh;
     }
 
-    private void runOne(Uri uri, String name) {
+    private void runOne(Uri uri, String name, String thisTimeDir) {
         if (!hasStorageAccess() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // 「用小白打开」的路径不能因为没授权就摆烂：先解到应用自己的目录，之后授权了再解一次即可
             post(() -> appendLog("没开「所有文件访问」，这次先解到应用自己的目录（结果卡里能打开）"));
@@ -1279,34 +1902,38 @@ public class MainActivity extends Activity {
         };
 
         try {
-            List<String> pwds = pwdBook.ordered();
+            lastVerifyNote = "";
+            List<String> probePwds = pwdBook.ordered();
+            List<String> pwds = pwdBook.allCandidates();
+            // 同目录说明文件里的「密码：xxx」也当候选（仅真实文件路径可读）
+            File realSrc = realFileOf(uri);
+            if (realSrc != null && realSrc.getParentFile() != null) {
+                List<String> hints = Util.scanPasswordHints(realSrc.getParentFile());
+                if (!hints.isEmpty()) {
+                    post(() -> appendLog("从同目录说明文件里读到候选密码：" + TextUtils.join("、", hints)));
+                    for (String h : hints) if (!pwds.contains(h)) pwds.add(h);
+                }
+            }
             boolean asked = false;
             String usedPassword = "";
 
-            // 1. 探测（读文件头，认格式、数条目）
+            // 1. 探测（读文件头，认格式、数条目）；探测只带常规密码本，避免探测阶段反复算 KDF
             post(() -> { tvTaskMeta.setText("正在识别格式…"); barTotal.setProgress(0); });
-            ArchiveEngine.Info info = probeRobust(src, pwds, name);
-            if (info.code == ArchiveEngine.ERR_PASSWORD) {
-                String entered = askPassword(name);
-                if (entered == null) {
-                    queueFail(name, "需要密码，已跳过");
-                    return;
-                }
-                usedPassword = entered;
-                asked = true;
-                pwds = withEnteredPassword(pwdBook.ordered(), entered);
-                info = probeRobust(src, pwds, name);
-                if (info.code == ArchiveEngine.ERR_PASSWORD) {
-                    // 有些 AES ZIP 的目录能被 libarchive 读到、但带密码仍不能探测；
-                    // 不在这里判死，直接让后面的 7-Zip 回退用这个密码尝试解。
-                    post(() -> appendLog("目录探测仍被加密挡住，直接用输入的密码尝试解压…"));
-                    info = new ArchiveEngine.Info();
-                    info.code = ArchiveEngine.OK;
-                    info.encrypted = true;
-                }
+            ArchiveEngine.Info info = probeRobust(src, probePwds, name);
+            if (info != null && info.code == ArchiveEngine.ERR_PASSWORD) {
+                // 包头也加密的包，探测阶段列不出目录；不要直接弹密码框，
+                // 先交给解压引擎用密码本 + 常见密码自动尝试，省得明明有密码还来问用户。
+                post(() -> appendLog("包头被加密，先用密码本和常见密码自动尝试…"));
+                ArchiveEngine.Info ph = new ArchiveEngine.Info();
+                ph.code = ArchiveEngine.OK;
+                ph.entries = 0;
+                ph.bytes = 0;
+                ph.encrypted = true;
+                info = ph;
             }
-            if (info.code != ArchiveEngine.OK) {
-                queueFail(name, ArchiveEngine.friendly(info.code) + "（" + info.message + "）");
+            if (info == null || info.code != ArchiveEngine.OK) {
+                queueFail(name, (info == null ? "格式探测失败" : ArchiveEngine.friendly(info.code))
+                        + (info == null || info.message == null ? "" : "（" + info.message + "）"));
                 return;
             }
 
@@ -1314,16 +1941,28 @@ public class MainActivity extends Activity {
             final int entries = info.entries;
             final boolean encrypted = info.encrypted;
             grandTotal = total > 0 ? total : 1;
+            final int candCount = pwds.size();
+            final int regularCount = probePwds.size();
             post(() -> {
-                tvTaskMeta.setText(String.format(Locale.US, "%d 个条目 · %s%s",
-                        entries, Util.size(total), encrypted ? " · 加密" : ""));
+                if (entries > 0) {
+                    tvTaskMeta.setText(String.format(Locale.US, "%d 个条目 · %s%s",
+                            entries, Util.size(total), encrypted ? " · 加密" : ""));
+                } else {
+                    tvTaskMeta.setText("正在用密码本自动尝试…");
+                }
                 barTotal.setProgress(0);
                 barFile.setProgress(1f);
-                appendLog("识别到 " + entries + " 个条目，解压中…");
+                appendLog(entries > 0 ? "识别到 " + entries + " 个条目，解压中…"
+                        : "包头已加密，用密码本自动尝试中…");
+                if (encrypted && candCount > regularCount) {
+                    appendLog("常规密码本没直接命中时会自动接着试常见简单密码（共 "
+                            + candCount + " 条候选）…");
+                }
             });
 
-            // 2. 解到底：.7z 走纯 Java 引擎（加密/加密头都行），其余走 libarchive，失败再换内置 7-Zip
-            ArchiveEngine.DeepResult dr = extractOnce(src, uri, name, pwds, info.entries);
+            // 2. 解到底：按真实文件头分派引擎（RAR → 内置 7-Zip，7z → Java，ZIP → zip4j，其余 libarchive）
+            File baseDir = resolveUnzipOutDir(uri, thisTimeDir);
+            ArchiveEngine.DeepResult dr = extractOnce(src, uri, name, pwds, info.entries, baseDir);
             if (dr.code == ArchiveEngine.ERR_PASSWORD) {
                 if (asked) {
                     queueFail(name, "密码不正确，已跳过");
@@ -1336,19 +1975,55 @@ public class MainActivity extends Activity {
                 }
                 usedPassword = entered;
                 asked = true;
-                pwds = withEnteredPassword(pwdBook.ordered(), entered);
-                dr = extractOnce(src, uri, name, pwds, info.entries);
+                pwds = withEnteredPassword(pwds, entered);
+                dr = extractOnce(src, uri, name, pwds, info.entries, baseDir);
                 if (dr.code == ArchiveEngine.ERR_PASSWORD) {
                     queueFail(name, "密码不正确，已跳过");
                     return;
                 }
             }
 
-            if (dr.code == ArchiveEngine.OK || dr.code == ArchiveEngine.ERR_CANCELLED) {
-                if (dr.code == ArchiveEngine.OK && !usedPassword.isEmpty()) {
-                    pwdBook.add(usedPassword, "");
+            if (dr.code == ArchiveEngine.OK) {
+                final String matched = dr.matchedPassword == null ? "" : dr.matchedPassword;
+                final String successPwd = !matched.isEmpty() ? matched : usedPassword;
+                if (!successPwd.isEmpty()) {
+                    boolean existed = pwdBook.rememberMatched(successPwd);
+                    if (!existed) post(() -> appendLog("密码命中，已记进密码本：" + successPwd));
+                    else post(() -> appendLog("密码命中，已更新密码本记录"));
+                }
+
+                // 解压后校验（可选）+ 校验通过后删除原压缩包（可选）
+                if (chkVerifyUnzip != null && chkVerifyUnzip.isChecked()) {
+                    post(() -> appendLog("开始解压后校验：用 7-Zip 逐条 CRC 自检…"));
+                    VerifyEngine.Result vr = verifyExtractedSource(uri, successPwd,
+                            dr.rootDir, dr.layers);
+                    lastVerifyNote = (vr.ok ? "\n【校验通过】" : "\n【校验失败】") + vr.message;
+                    post(() -> appendLog((vr.ok ? "校验通过：" : "校验失败：") + vr.message));
+                    if (chkDelUnzip != null && chkDelUnzip.isChecked()) {
+                        if (vr.ok) {
+                            boolean del = deleteSourceUri(uri);
+                            if (del) {
+                                lastVerifyNote += "\n已删除原压缩包";
+                                post(() -> appendLog("校验通过，已删除原压缩包"));
+                            } else {
+                                lastVerifyNote += "\n删除原压缩包失败（可能没有写权限）";
+                                post(() -> appendLog("删除原压缩包失败（可能没有写权限）"));
+                            }
+                        } else {
+                            lastVerifyNote += "\n校验未通过，原压缩包已保留";
+                            post(() -> appendLog("校验未通过，原压缩包已保留"));
+                        }
+                    }
                 }
                 finishOk(name, dr);
+            } else if (dr.code == ArchiveEngine.ERR_CANCELLED) {
+                post(() -> {
+                    tvResultTitle.setText("已取消");
+                    tvResultTitle.setTextColor(UiKit.TEXT_SUB);
+                    tvResultPath.setText(name + " 的解压已取消。");
+                    tvTaskMeta.setText("已取消");
+                    resultCard.setVisibility(View.VISIBLE);
+                });
             } else {
                 queueFail(name, ArchiveEngine.friendly(dr.code) + "：" + dr.message);
             }
@@ -1359,8 +2034,7 @@ public class MainActivity extends Activity {
     }
 
     private ArchiveEngine.DeepResult extractOnce(ArchiveEngine.Source src, Uri uri, String name,
-                                                 List<String> pwds, int entries) throws Exception {
-        File base = outRoot();
+                                                 List<String> pwds, int entries, File base) throws Exception {
         ParcelFileDescriptor hold = null;
         try {
             String path;
@@ -1423,6 +2097,7 @@ public class MainActivity extends Activity {
         if (tops.size() == 1 && tops.get(0).isFile()) parentForOpen = root;
 
         final File openTarget = parentForOpen;
+        final String vnote = lastVerifyNote == null ? "" : lastVerifyNote;
         post(() -> {
             barTotal.setProgress(1f);
             barFile.setProgress(1f);
@@ -1432,10 +2107,11 @@ public class MainActivity extends Activity {
             btnOpenFile.setVisibility(View.VISIBLE);
             tvResultTitle.setText("解压完成");
             tvResultTitle.setTextColor(UiKit.GREEN);
-            tvResultPath.setText(String.format(Locale.US, "%s · %d 个文件 · %s · %d 层\n%s",
+            tvResultPath.setText(String.format(Locale.US, "%s · %d 个文件 · %s · %d 层\n%s%s",
                     name, dr.files, Util.size(dr.bytes), Math.max(dr.layers, 1),
-                    openTarget.getAbsolutePath()));
+                    openTarget.getAbsolutePath(), vnote));
             appendLog("✓ 完成：" + dr.files + " 个文件，共 " + Util.size(dr.bytes));
+            if (!vnote.isEmpty()) appendLog(vnote.trim());
             tvTaskMeta.setText("完成");
             lastResultDir = openTarget;
         });
@@ -1461,7 +2137,8 @@ public class MainActivity extends Activity {
             input.setPadding(p, p, p, p);
             AlertDialog dlg = new AlertDialog.Builder(this)
                     .setTitle("「" + name + "」需要密码")
-                    .setMessage("输入后会记进密码本，后面的包遇到同一个密码会自动用。\n"
+                    .setMessage("密码本和常见密码都没能解开这个包。\n"
+                            + "输入后会记进密码本，后面的包遇到同一个密码会自动用。\n"
                             + "不确定就点“跳过”，这个包先挂起，其他包继续解，最后统一报告失败。")
                     .setView(input)
                     .setPositiveButton("解压", null)
@@ -1546,7 +2223,7 @@ public class MainActivity extends Activity {
         }
 
         @Override public void onMatchedPassword(String pwd) {
-            post(() -> appendLog("密码本命中：" + pwd));
+            post(() -> appendLog("自动匹配到密码：" + pwd));
         }
 
         @Override public boolean isCancelled() {
@@ -2435,6 +3112,10 @@ public class MainActivity extends Activity {
         }
         if (roots.isEmpty()) { toast("文件不在了，没法压缩"); return; }
         compItems.clear();
+        compSourceUris.clear();
+        compTreeUris.clear();
+        compLocalRoots.clear();
+        compLocalRoots.addAll(roots);
         compItems.addAll(CompressEngine.fromFiles(roots));
         if (compItems.isEmpty()) { toast("选中的内容里没有可压缩的文件"); return; }
         refreshCompSrc();
@@ -2581,16 +3262,58 @@ public class MainActivity extends Activity {
 
     private void showPwdBook() {
         List<PasswordBook.Item> items = pwdBook.load();
+        ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         int p = UiKit.dp(this, 16);
         box.setPadding(p, p, p, p);
 
+        TextView hint = new TextView(this);
+        hint.setText("常见简单密码会在后台自动尝试，不在这里显示；只有真正命中后才记入密码本。");
+        hint.setTextSize(11);
+        hint.setTextColor(UiKit.TEXT_SUB);
+        hint.setPadding(0, 0, 0, UiKit.dp(this, 8));
+        box.addView(hint);
+
+        // 新增密码 + 备注
+        LinearLayout addRow = new LinearLayout(this);
+        addRow.setOrientation(LinearLayout.HORIZONTAL);
+        addRow.setGravity(Gravity.CENTER_VERTICAL);
+        EditText input = new EditText(this);
+        input.setHint("新增密码");
+        input.setSingleLine(true);
+        input.setTextSize(13);
+        EditText noteInput = new EditText(this);
+        noteInput.setHint("备注");
+        noteInput.setSingleLine(true);
+        noteInput.setTextSize(13);
+        addRow.addView(input, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        nlp.leftMargin = UiKit.dp(this, 6);
+        addRow.addView(noteInput, nlp);
+        TextView add = UiKit.smallButton(this, "添加");
+        add.setOnClickListener(v -> {
+            String s = input.getText().toString().trim();
+            if (s.isEmpty()) { toast("密码不能为空"); return; }
+            pwdBook.add(s, noteInput.getText().toString().trim());
+            toast("已加入");
+            if (pwdDialog != null) pwdDialog.dismiss();
+            showPwdBook();
+        });
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.leftMargin = UiKit.dp(this, 6);
+        addRow.addView(add, alp);
+        box.addView(addRow);
+
         if (items.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("还没有密码。解压遇到加密包时会自动记进来。");
+            empty.setText("还没有密码。解压遇到加密包时会自动记进来，也可以手动添加或导入 txt。");
             empty.setTextSize(12);
             empty.setTextColor(UiKit.TEXT_SUB);
+            empty.setPadding(0, UiKit.dp(this, 14), 0, UiKit.dp(this, 6));
             box.addView(empty);
         } else {
             for (int i = 0; i < items.size(); i++) {
@@ -2599,19 +3322,41 @@ public class MainActivity extends Activity {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout mid = new LinearLayout(this);
+                mid.setOrientation(LinearLayout.VERTICAL);
                 TextView tv = new TextView(this);
                 tv.setText(it.pwd);
                 tv.setTextSize(14);
+                tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
                 tv.setTextColor(UiKit.TEXT);
+                mid.addView(tv);
+                StringBuilder meta = new StringBuilder();
+                if (it.note != null && !it.note.isEmpty()) meta.append("备注：").append(it.note).append("  ·  ");
+                meta.append("命中 ").append(it.hits).append(" 次");
+                if (it.last != null && !it.last.isEmpty()) meta.append("  ·  最近 ").append(it.last);
+                TextView tvMeta = new TextView(this);
+                tvMeta.setText(meta.toString());
+                tvMeta.setTextSize(11);
+                tvMeta.setTextColor(UiKit.TEXT_SUB);
+                tvMeta.setPadding(0, UiKit.dp(this, 2), 0, 0);
+                mid.addView(tvMeta);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-                row.addView(tv, lp);
+                row.addView(mid, lp);
+                TextView editNote = UiKit.smallButton(this, "备注");
+                editNote.setOnClickListener(v -> editPasswordNote(idx, it));
+                row.addView(editNote);
                 TextView del = UiKit.smallButton(this, "删");
                 del.setOnClickListener(v -> {
                     pwdBook.remove(idx);
                     toast("已删除");
+                    if (pwdDialog != null) pwdDialog.dismiss();
+                    showPwdBook();
                 });
-                row.addView(del);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dlp.leftMargin = UiKit.dp(this, 4);
+                row.addView(del, dlp);
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 rlp.bottomMargin = UiKit.dp(this, 6);
@@ -2619,31 +3364,85 @@ public class MainActivity extends Activity {
             }
         }
 
-        LinearLayout addRow = new LinearLayout(this);
-        addRow.setOrientation(LinearLayout.HORIZONTAL);
-        addRow.setPadding(0, UiKit.dp(this, 10), 0, 0);
-        EditText input = new EditText(this);
-        input.setHint("新增密码");
-        input.setSingleLine(true);
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        addRow.addView(input, ilp);
-        TextView add = UiKit.smallButton(this, "加");
-        add.setOnClickListener(v -> {
-            String s = input.getText().toString().trim();
-            if (s.isEmpty()) return;
-            pwdBook.add(s, "");
-            input.setText("");
-            toast("已加入");
+        LinearLayout foot = new LinearLayout(this);
+        foot.setOrientation(LinearLayout.HORIZONTAL);
+        foot.setPadding(0, UiKit.dp(this, 10), 0, 0);
+        TextView imp = UiKit.smallButton(this, "导入 txt（每行一条）");
+        imp.setOnClickListener(v -> {
+            reopenPwdAfterImport = true;
+            if (pwdDialog != null) pwdDialog.dismiss();
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            try { startActivityForResult(i, REQ_IMPORT_PWD); }
+            catch (Exception e) { toast("没有找到文件选择器"); reopenPwdAfterImport = false; }
         });
-        addRow.addView(add);
-        box.addView(addRow);
+        foot.addView(imp);
+        TextView simpleCount = new TextView(this);
+        simpleCount.setText("简单密码池 " + PasswordBook.simplePasswords().size() + " 条（隐藏）");
+        simpleCount.setTextSize(11);
+        simpleCount.setTextColor(UiKit.TEXT_SUB);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        slp.leftMargin = UiKit.dp(this, 8);
+        foot.addView(simpleCount, slp);
+        box.addView(foot);
 
-        new AlertDialog.Builder(this)
+        sv.addView(box);
+        pwdDialog = new AlertDialog.Builder(this)
                 .setTitle("密码本（" + items.size() + " 条）")
-                .setView(box)
+                .setView(sv)
                 .setPositiveButton("关闭", null)
-                .show();
+                .create();
+        pwdDialog.show();
+    }
+
+    private void editPasswordNote(int idx, PasswordBook.Item item) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(item.note == null ? "" : item.note);
+        input.setHint("备注，比如：群常用 / 某整合包");
+        int ep = UiKit.dp(this, 16);
+        input.setPadding(ep, ep, ep, ep);
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("修改备注：" + item.pwd)
+                .setView(input)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    pwdBook.updateNote(idx, input.getText().toString().trim());
+                    toast("备注已更新");
+                    dlg.dismiss();
+                    if (pwdDialog != null) pwdDialog.dismiss();
+                    showPwdBook();
+                }));
+        dlg.show();
+    }
+
+    private void importPasswordTxt(Uri uri) {
+        if (uri == null) { reopenPwdAfterImport = false; return; }
+        new Thread(() -> {
+            int added = 0;
+            String err = null;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new java.io.IOException("打不开这个文件");
+                added = pwdBook.importTxt(in);
+            } catch (Throwable t) {
+                err = t.getMessage() == null ? t.toString() : t.getMessage();
+            }
+            final int n = added;
+            final String e = err;
+            post(() -> {
+                toast(e != null ? ("导入失败：" + e)
+                        : (n > 0 ? ("已导入 " + n + " 条密码") : "没有新增密码（可能都已经在密码本里）"));
+                if (reopenPwdAfterImport) {
+                    reopenPwdAfterImport = false;
+                    if (!isFinishing()) showPwdBook();
+                }
+            });
+        }, "lvxia-pwdimport").start();
     }
 
     private boolean isInstalled(String pkg) {
@@ -2695,7 +3494,7 @@ public class MainActivity extends Activity {
         TextView repo = aboutRow(box, "开源", "github.com/ShenShangShenShang/xiaobai-unzip", true);
         repo.setOnClickListener(v -> openRepo());
         aboutRow(box, "内核", "7-Zip · libarchive · Commons Compress", false);
-        aboutRow(box, "协议", "开源，禁止商用（PolyForm Noncommercial 1.0.0）", false);
+        aboutRow(box, "协议", "开源，禁止商用 + NO CLAUDE（PolyForm Noncommercial 1.0.0）", false);
 
         TextView why = new TextView(this);
         why.setText("为什么做：Bandizip 免费版密码本只能存一个密码，多密码要付费，我觉得为这一个功能付费没必要。"

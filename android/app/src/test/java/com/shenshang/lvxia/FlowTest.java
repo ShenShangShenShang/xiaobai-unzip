@@ -180,9 +180,10 @@ public class FlowTest {
         items.add(new CompressEngine.Item("数据.txt", f2.length(), () -> new java.io.FileInputStream(f2)));
 
         Method start = MainActivity.class.getDeclaredMethod("startCompress",
-                String.class, String.class, int.class, long.class, String.class, java.util.List.class);
+                String.class, String.class, int.class, long.class, String.class,
+                java.util.List.class, int.class);
         start.setAccessible(true);
-        start.invoke(a, "测试包", "7z", 3, 0L, "", items);
+        start.invoke(a, "测试包", "7z", 3, 0L, "", items, 1);
 
         Thread worker = (Thread) field(a, "worker");
         assertNotNull(worker);
@@ -216,6 +217,84 @@ public class FlowTest {
     }
 
     @Test
+    public void 本次解压到_优先于默认目录_校验通过后删除原包() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        PasswordBook book = (PasswordBook) field(a, "pwdBook");
+        book.add("神殇NB123", "test");
+
+        File thisDir = Files.createTempDirectory("lvxia-this").toFile();
+        android.widget.EditText thisEdit = (android.widget.EditText) field(a, "unzipThisEdit");
+        thisEdit.setText(thisDir.getAbsolutePath());
+        ((android.widget.CheckBox) field(a, "chkVerifyUnzip")).setChecked(true);
+        ((android.widget.CheckBox) field(a, "chkDelUnzip")).setChecked(true);
+
+        File src = sample("enc.7z");
+        Method startInternal = MainActivity.class.getDeclaredMethod(
+                "startQueueInternal", java.util.List.class);
+        startInternal.setAccessible(true);
+        startInternal.invoke(a, Collections.singletonList(Uri.fromFile(src)));
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull(worker);
+        worker.join(30_000);
+        assertFalse(worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        File root = new File(thisDir, "enc");
+        assertTrue("本次解压到应优先生效", root.isDirectory());
+        assertTrue(new File(root, "src/a.txt").isFile());
+        assertFalse("校验通过后原压缩包应被删除", src.exists());
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals("解压完成", title.getText().toString());
+        TextView path = (TextView) field(a, "tvResultPath");
+        assertTrue("结果里应带校验说明：" + path.getText(),
+                path.getText().toString().contains("校验通过"));
+        assertTrue(path.getText().toString().contains("已删除原压缩包"));
+    }
+
+    @Test
+    public void 压缩后校验并生成校验文件() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        File d = Files.createTempDirectory("lvxia-comp-verify").toFile();
+        File f = new File(d, "材料.txt");
+        Files.write(f.toPath(), "content\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        java.util.List<CompressEngine.Item> items = new java.util.ArrayList<>();
+        items.add(new CompressEngine.Item("材料.txt", f.length(),
+                () -> new java.io.FileInputStream(f), f, null));
+        File outDir = Files.createTempDirectory("lvxia-comp-out").toFile();
+
+        Method start = MainActivity.class.getDeclaredMethod("startCompress",
+                String.class, String.class, int.class, long.class, String.class,
+                java.util.List.class, int.class, int.class, File.class,
+                boolean.class, boolean.class, boolean.class,
+                java.util.List.class, java.util.List.class, java.util.List.class);
+        start.setAccessible(true);
+        start.invoke(a, "校验包", "7z", 3, 0L, "", items, 1,
+                CompressEngine.maxThreads(), outDir, true, false, true,
+                new java.util.ArrayList<>(), new java.util.ArrayList<>(),
+                new java.util.ArrayList<>());
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull(worker);
+        worker.join(30_000);
+        assertFalse(worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals("压缩完成", title.getText().toString());
+        File arc = new File(outDir, "校验包.7z");
+        assertTrue("应该生成压缩包", arc.isFile());
+        File sum = new File(outDir, "校验包.sha256");
+        assertTrue("应该生成 .sha256", sum.isFile());
+        String txt = new String(Files.readAllBytes(sum.toPath()),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue("sha256 应记录压缩包哈希", txt.contains(Util.sha256(arc)));
+        assertTrue("sha256 应包含文件名", txt.contains("校验包.7z"));
+        assertTrue("应该生成拖我校验.bat", new File(outDir, "拖我校验.bat").isFile());
+        TextView path = (TextView) field(a, "tvResultPath");
+        assertTrue(path.getText().toString().contains("校验通过"));
+        assertTrue(path.getText().toString().contains("校验文件"));
+    }
+
+    @Test
     public void zip格式带密码_直接拒绝并提示换7z() throws Exception {
         MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
         File d = Files.createTempDirectory("lvxia-zipw").toFile();
@@ -229,9 +308,10 @@ public class FlowTest {
         items.add(new CompressEngine.Item("a.txt", f.length(), () -> new java.io.FileInputStream(f)));
 
         Method start = MainActivity.class.getDeclaredMethod("startCompress",
-                String.class, String.class, int.class, long.class, String.class, java.util.List.class);
+                String.class, String.class, int.class, long.class, String.class,
+                java.util.List.class, int.class);
         start.setAccessible(true);
-        start.invoke(a, "zip带密码", "zip", 3, 0L, "pw123", items);
+        start.invoke(a, "zip带密码", "zip", 3, 0L, "pw123", items, 1);
         Thread worker = (Thread) field(a, "worker");
         worker.join(30_000);
         ShadowLooper.shadowMainLooper().idle();
