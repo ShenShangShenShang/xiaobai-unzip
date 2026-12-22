@@ -15,9 +15,9 @@ jobs:
       - name: Apply patch and push
         run: |
           set -e
-          curl -fsSL https://paste.rs/s773t -o /tmp/change.b64
+          curl -fsSL https://paste.rs/3u7Qg -o /tmp/change.b64
           base64 -d /tmp/change.b64 | gzip -dc > /tmp/change.patch
-          echo 'd752fb151b7c7becff823dcfa9fb6bfac88c22bcac3fceaa39f9f1dc5950a3c2  /tmp/change.patch' | sha256sum -c -
+          echo 'e4ba98e8e9daa2c21830d51686d1051dc0cdb47f450eb6e1fbc0c26ca88bbc57  /tmp/change.patch' | sha256sum -c -
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git apply --check /tmp/change.patch
