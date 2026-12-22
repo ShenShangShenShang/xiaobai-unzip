@@ -106,16 +106,21 @@ public final class SevenZip {
         outDir.mkdirs();
 
         if (pwds == null) pwds = new ArrayList<>();
-        if (pwds.isEmpty()) pwds.add("");
+        // 先不带密码试一次：未加密的包直接成功，不能把候选表第一条误记成“命中的密码”。
+        List<String> tryList = new ArrayList<>();
+        tryList.add("");
+        for (String p : pwds) {
+            if (p != null && !p.isEmpty()) tryList.add(p);
+        }
 
         File link = asciiLink(ctx, archivePath);
         String arc = link != null ? link.getAbsolutePath() : archivePath;
         File tempOut = tempOutDir(ctx);
 
         int tried = 0;
-        int total = pwds.size();
+        int total = tryList.size();
         try {
-            for (String pwd : pwds) {
+            for (String pwd : tryList) {
                 if (cb != null && cb.isCancelled()) {
                     r.code = ERR_CANCELLED;
                     r.message = "已取消";
@@ -137,12 +142,14 @@ public final class SevenZip {
                         r.message = "解压出来了但搬不进目标目录：" + t.getMessage();
                         return r;
                     }
-                    one.matchedPassword = pwd;
+                    one.matchedPassword = pwd == null ? "" : pwd;
                     return one;
                 }
                 if (one.code == ERR_CANCELLED || one.code == ERR_NOT_ARCHIVE) return one;
                 if (one.code != ERR_PASSWORD) return one;
-                if (cb != null && tried <= 8) cb.onLog("密码不对（第 " + tried + " 个），换下一个…");
+                if (cb != null && tried <= 8 && pwd != null && !pwd.isEmpty()) {
+                    cb.onLog("密码不对（第 " + tried + " 个），换下一个…");
+                }
             }
             r.code = ERR_PASSWORD;
             r.message = "试了 " + tried + " 个密码都不对";
