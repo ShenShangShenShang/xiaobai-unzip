@@ -65,11 +65,13 @@ pack("分卷包.7z", "7z", ["."], vol_dir, vol="2k")
 print("  生成的分卷:", sorted(f for f in os.listdir(WORK) if f.startswith("分卷包.7z.")))
 
 
+ROOT = tk.Tk()
+ROOT.withdraw()
+
+
 def run_case(name, archive, expect_files):
     out = os.path.join(WORK, "_out_" + name)
-    root = tk.Tk()
-    root.withdraw()
-    app = ui.App(root)
+    app = ui.App(ROOT)
     app.book.items = []
     app.archive = archive
     app.archive_used = archive
@@ -81,7 +83,7 @@ def run_case(name, archive, expect_files):
     app.do_extract(all_items=True)
     t = time.time()
     while time.time() - t < 40:
-        root.update()
+        ROOT.update()
         time.sleep(0.02)
         # 递归跑完的标志：按钮恢复可用 且 已经不再出现新文件
     remaining = find_archives_in(out) if os.path.isdir(out) else []
@@ -89,7 +91,6 @@ def run_case(name, archive, expect_files):
     for r_, _d, fs in os.walk(out):
         for f in fs:
             files.append(os.path.relpath(os.path.join(r_, f), out))
-    root.destroy()
 
     ok = (len(files) == expect_files) and (len(remaining) == 0)
     print(f"[{'PASS' if ok else 'FAIL'}] {name}")

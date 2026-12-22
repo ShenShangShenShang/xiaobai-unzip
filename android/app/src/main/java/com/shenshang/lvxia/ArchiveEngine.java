@@ -45,7 +45,8 @@ public final class ArchiveEngine {
 
     /**
      * 7z / 7zzs 每试一个密码都要算一次 KDF 或起进程，上千条三位数全量轮询在手机上会慢到不可用。
-     * 慢引擎保留全部常规密码本，再补前 80 条热点简单密码；ZIP 走进程内 zip4j 校验，可以用完整池子。
+     * 未勾选「穷举简单密码」时慢引擎保留全部常规密码本，再补前 80 条热点简单密码；
+     * 勾选后传入 bruteSimple=true，慢引擎也走完整候选表（会明显变慢）；ZIP 始终可走完整池子。
      */
     static final int SLOW_PWD_LIMIT = 80;
 
@@ -513,6 +514,11 @@ public final class ArchiveEngine {
      */
     public static int extractOneAuto(android.content.Context ctx, String path, String displayName,
                                      File outDir, List<String> pwd, Cb cb) {
+        return extractOneAuto(ctx, path, displayName, outDir, pwd, cb, false);
+    }
+
+    public static int extractOneAuto(android.content.Context ctx, String path, String displayName,
+                                     File outDir, List<String> pwd, Cb cb, boolean bruteSimple) {
         File first = new File(path);
         File merged = null;
         File carved = null;
@@ -550,7 +556,7 @@ public final class ArchiveEngine {
                             + displayName + " … → " + Util.size(merged.length()));
                     String dn = displayName == null ? pv.stem : displayName;
                     dn = Util.stripArchiveExt(dn);
-                    return extractOneAutoInner(ctx, merged.getAbsolutePath(), dn, outDir, pwd, cb);
+                    return extractOneAutoInner(ctx, merged.getAbsolutePath(), dn, outDir, pwd, cb, bruteSimple);
                 }
             }
             // .001 分卷先拼回整包（7-Zip 的分卷就是纯字节切分）
@@ -559,17 +565,17 @@ public final class ArchiveEngine {
                 if (cb != null) cb.onLog("分卷合并：" + first.getName() + " … → " + Util.size(merged.length()));
                 String dn = displayName;
                 if (dn != null && Util.isSplitFirst(dn)) dn = dn.substring(0, dn.length() - 4);   // 去掉 ".001"
-                return extractOneAutoInner(ctx, merged.getAbsolutePath(), dn, outDir, pwd, cb);
+                return extractOneAutoInner(ctx, merged.getAbsolutePath(), dn, outDir, pwd, cb, bruteSimple);
             }
             // 视频等数据后面藏 ZIP：文件头认不出时才切出真正的 ZIP 段
             if ("other".equals(sniffPath(path))) {
                 carved = carveEmbeddedZip(first, ctx.getCacheDir());
                 if (carved != null) {
                     if (cb != null) cb.onLog("发现文件里内嵌 ZIP（前面有多余数据），已切出来读取");
-                    return extractOneAutoInner(ctx, carved.getAbsolutePath(), displayName, outDir, pwd, cb);
+                    return extractOneAutoInner(ctx, carved.getAbsolutePath(), displayName, outDir, pwd, cb, bruteSimple);
                 }
             }
-            return extractOneAutoInner(ctx, path, displayName, outDir, pwd, cb);
+            return extractOneAutoInner(ctx, path, displayName, outDir, pwd, cb, bruteSimple);
         } catch (Throwable t) {
             if (cb != null) cb.onLog("分卷合并/预处理失败：" + t.getMessage());
             return ERR_OTHER;
@@ -629,9 +635,10 @@ public final class ArchiveEngine {
     }
 
     private static int extractOneAutoInner(android.content.Context ctx, String path, String displayName,
-                                           File outDir, List<String> pwd, Cb cb) {
+                                           File outDir, List<String> pwd, Cb cb, boolean bruteSimple) {
         //noinspection ResultOfMethodCallIgnored
         outDir.mkdirs();
+        List<String> cands = bruteSimple ? pwd : slowCandidates(pwd);
         String fmt = sniffPath(path);
         String lowerName = (displayName == null ? "" : displayName).toLowerCase(Locale.US);
         String lowerPath = path == null ? "" : path.toLowerCase(Locale.US);
@@ -646,15 +653,15 @@ public final class ArchiveEngine {
                 || lowerPath.endsWith(".tar.gz") || lowerPath.endsWith(".tgz");
 
         // RAR / RAR5（尤其是加密 RAR5）：libarchive 的多密码回调在手机上不可靠，
-        // 直接交给官方 7-Zip 引擎；密码按常规密码本 + 热点简单密码逐个试，错了立刻退出。
+        // 直接交给官方 7-Zip 引擎；密码按完整候选（勾选穷举时）或常规 + 热点简单密码逐个试，错了立刻退出。
         if (isRar && SevenZip.available(ctx)) {
-            int rc = extractBySevenZip(ctx, path, outDir, slowCandidates(pwd), displayName, cb);
+            int rc = extractBySevenZip(ctx, path, outDir, cands, displayName, cb);
             if (rc == OK || rc == ERR_CANCELLED || rc == ERR_PASSWORD) return rc;
             if (cb != null) cb.onLog("7-Zip 没解开 RAR，换 libarchive 再试一次");
         }
 
         if (is7z) {
-            List<String> slow = slowCandidates(pwd);
+            List<String> slow = cands;
             JavaSevenZ.Result jr = JavaSevenZ.extract(path, outDir, slow, cb);
             if (jr.code == JavaSevenZ.OK) {
                 if (cb != null && !jr.matchedPassword.isEmpty()) cb.onMatchedPassword(jr.matchedPassword);
@@ -693,7 +700,7 @@ public final class ArchiveEngine {
             if (cb != null) cb.onLog("Java ZIP 没解开（" + zr.message + "），换 libarchive 再试");
         }
 
-        List<String> slow = slowCandidates(pwd);
+        List<String> slow = cands;
         LayerResult lr = extractOne(new FileSource(new File(path)), outDir, slow, cb);
         if (lr.code == OK || lr.code == ERR_CANCELLED) return lr.code;
         // 以前这里遇到 ERR_PASSWORD 且候选多就直接返回，导致 RAR 永远轮不到 7-Zip 兜底。
@@ -731,6 +738,12 @@ public final class ArchiveEngine {
     public static DeepResult extractDeepAuto(android.content.Context ctx, String path, String archiveName,
                                              File baseDir, List<String> pwd, int maxDepth, Cb cb0,
                                              int topEntries) {
+        return extractDeepAuto(ctx, path, archiveName, baseDir, pwd, maxDepth, cb0, topEntries, false);
+    }
+
+    public static DeepResult extractDeepAuto(android.content.Context ctx, String path, String archiveName,
+                                             File baseDir, List<String> pwd, int maxDepth, Cb cb0,
+                                             int topEntries, boolean bruteSimple) {
         final String[] pwdHit = {""};
         final Cb cb = relay(cb0, pwdHit);
         DeepResult res = new DeepResult();
@@ -748,7 +761,7 @@ public final class ArchiveEngine {
         if (beforeKids != null) for (File f : beforeKids) before.add(f.getName());
 
         if (cb != null) cb.onLayer(1, archiveName);
-        int code = extractOneAuto(ctx, path, archiveName, root, pwd, cb);
+        int code = extractOneAuto(ctx, path, archiveName, root, pwd, cb, bruteSimple);
         if (code != OK) {
             res.code = code;
             res.message = code == ERR_PASSWORD ? "密码都不对" : "没解开";
@@ -793,7 +806,7 @@ public final class ArchiveEngine {
                 if (cb != null) cb.onLayer(depth, nest.getName());
                 File nestOut = new File(nest.getParentFile(), Util.stripArchiveExt(nest.getName()));
                 if (nestOut.getAbsolutePath().equals(nest.getAbsolutePath())) nestOut = new File(nest.getParentFile(), nest.getName() + "_x");
-                int nc = extractOneAuto(ctx, nest.getAbsolutePath(), nest.getName(), nestOut, pwd, cb);
+                int nc = extractOneAuto(ctx, nest.getAbsolutePath(), nest.getName(), nestOut, pwd, cb, bruteSimple);
                 if (nc == OK) {
                     any = true;
                     if (cb != null) cb.onLog("剥壳：" + nest.getName() + " → " + nestOut.getName());

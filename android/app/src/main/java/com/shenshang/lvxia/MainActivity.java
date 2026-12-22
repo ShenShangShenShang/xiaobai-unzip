@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
 
     // 输出目录（解压页 / 压缩页各自独立）
     private EditText unzipDefaultEdit, unzipThisEdit, compressDefaultEdit, compressThisEdit;
-    private CheckBox chkVerifyUnzip, chkDelUnzip, chkVerifyZip, chkDelZip, chkSumZip;
+    private CheckBox chkVerifyUnzip, chkDelUnzip, chkBruteSimple, chkVerifyZip, chkDelZip, chkSumZip;
     private EditText compThreadsInput;
     private int maxCompressThreads;
     private int compThreads;
@@ -597,6 +597,19 @@ public class MainActivity extends Activity {
             if (checked && chkVerifyUnzip != null) chkVerifyUnzip.setChecked(true);
         });
         card.addView(chkDelUnzip, topLp(2));
+
+        chkBruteSimple = new CheckBox(this);
+        chkBruteSimple.setText("穷举简单密码");
+        chkBruteSimple.setTextSize(13);
+        chkBruteSimple.setTextColor(UiKit.TEXT);
+        chkBruteSimple.setChecked(false);
+        card.addView(chkBruteSimple, topLp(2));
+
+        TextView bruteHint = new TextView(this);
+        bruteHint.setText("默认关闭；勾选后额外尝试 000–999、连号、重号等简单密码，压缩包多时会变慢");
+        bruteHint.setTextSize(11);
+        bruteHint.setTextColor(UiKit.TEXT_SUB);
+        card.addView(bruteHint, topLp(1));
         return card;
     }
 
@@ -2088,6 +2101,7 @@ public class MainActivity extends Activity {
 
         final String dirSnap = thisUnzipDir();
         thisUnzipDirText = dirSnap;
+        final boolean bruteSimpleSnap = chkBruteSimple != null && chkBruteSimple.isChecked();
         worker = new Thread(() -> {
             List<Uri> prepared = prepareQueueUris(uris);
             post(() -> { queueTotal = prepared.size(); });
@@ -2096,7 +2110,7 @@ public class MainActivity extends Activity {
                 Uri u = prepared.get(idx);
                 String name = displayName(u);
                 postTaskName(name, (idx + 1) + "/" + prepared.size());
-                runOne(u, name, dirSnap);
+                runOne(u, name, dirSnap, bruteSimpleSnap);
             }
             post(() -> {
                 hideTaskButtons();
@@ -2288,7 +2302,7 @@ public class MainActivity extends Activity {
         return fresh;
     }
 
-    private void runOne(Uri uri, String name, String thisTimeDir) {
+    private void runOne(Uri uri, String name, String thisTimeDir, boolean includeSimple) {
         if (!hasStorageAccess() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             // 「用小白打开」的路径不能因为没授权就摆烂：先解到应用自己的目录，之后授权了再解一次即可
             post(() -> appendLog("没开「所有文件访问」，这次先解到应用自己的目录（结果卡里能打开）"));
@@ -2308,7 +2322,7 @@ public class MainActivity extends Activity {
         try {
             lastVerifyNote = "";
             List<String> probePwds = pwdBook.ordered();
-            List<String> pwds = pwdBook.allCandidates();
+            List<String> pwds = pwdBook.candidates(includeSimple);
             // 同目录说明文件里的「密码：xxx」也当候选（仅真实文件路径可读）
             File realSrc = realFileOf(uri);
             if (realSrc != null && realSrc.getParentFile() != null) {
@@ -2326,8 +2340,10 @@ public class MainActivity extends Activity {
             ArchiveEngine.Info info = probeRobust(src, probePwds, name);
             if (info != null && info.code == ArchiveEngine.ERR_PASSWORD) {
                 // 包头也加密的包，探测阶段列不出目录；不要直接弹密码框，
-                // 先交给解压引擎用密码本 + 常见密码自动尝试，省得明明有密码还来问用户。
-                post(() -> appendLog("包头被加密，先用密码本和常见密码自动尝试…"));
+                // 先交给解压引擎用密码本（或勾选后的简单密码池）自动尝试，省得明明有密码还来问用户。
+                post(() -> appendLog(includeSimple
+                        ? "包头被加密，先用密码本和简单密码池自动尝试…"
+                        : "包头被加密，先用密码本自动尝试…"));
                 ArchiveEngine.Info ph = new ArchiveEngine.Info();
                 ph.code = ArchiveEngine.OK;
                 ph.entries = 0;
@@ -2352,27 +2368,28 @@ public class MainActivity extends Activity {
                     tvTaskMeta.setText(String.format(Locale.US, "%d 个条目 · %s%s",
                             entries, Util.size(total), encrypted ? " · 加密" : ""));
                 } else {
-                    tvTaskMeta.setText("正在用密码本自动尝试…");
+                    tvTaskMeta.setText(includeSimple ? "正在用密码本和简单密码池自动尝试…" : "正在用密码本自动尝试…");
                 }
                 barTotal.setProgress(0);
                 barFile.setProgress(1f);
                 appendLog(entries > 0 ? "识别到 " + entries + " 个条目，解压中…"
-                        : "包头已加密，用密码本自动尝试中…");
-                if (encrypted && candCount > regularCount) {
-                    appendLog("常规密码本没直接命中时会自动接着试常见简单密码（共 "
+                        : (includeSimple ? "包头已加密，用密码本和简单密码池自动尝试中…"
+                                         : "包头已加密，用密码本自动尝试中…"));
+                if (encrypted && includeSimple && candCount > regularCount) {
+                    appendLog("已勾选穷举简单密码：常规密码本没命中时会继续试常见简单密码（共 "
                             + candCount + " 条候选）…");
                 }
             });
 
             // 2. 解到底：按真实文件头分派引擎（RAR → 内置 7-Zip，7z → Java，ZIP → zip4j，其余 libarchive）
             File baseDir = resolveUnzipOutDir(uri, thisTimeDir);
-            ArchiveEngine.DeepResult dr = extractOnce(src, uri, name, pwds, info.entries, baseDir);
+            ArchiveEngine.DeepResult dr = extractOnce(src, uri, name, pwds, info.entries, baseDir, includeSimple);
             if (dr.code == ArchiveEngine.ERR_PASSWORD) {
                 if (asked) {
                     queueFail(name, "密码不正确，已跳过");
                     return;
                 }
-                String entered = askPassword(name);
+                String entered = askPassword(name, includeSimple);
                 if (entered == null) {
                     queueFail(name, "需要密码，已跳过");
                     return;
@@ -2380,7 +2397,7 @@ public class MainActivity extends Activity {
                 usedPassword = entered;
                 asked = true;
                 pwds = withEnteredPassword(pwds, entered);
-                dr = extractOnce(src, uri, name, pwds, info.entries, baseDir);
+                dr = extractOnce(src, uri, name, pwds, info.entries, baseDir, includeSimple);
                 if (dr.code == ArchiveEngine.ERR_PASSWORD) {
                     queueFail(name, "密码不正确，已跳过");
                     return;
@@ -2438,7 +2455,8 @@ public class MainActivity extends Activity {
     }
 
     private ArchiveEngine.DeepResult extractOnce(ArchiveEngine.Source src, Uri uri, String name,
-                                                 List<String> pwds, int entries, File base) throws Exception {
+                                                 List<String> pwds, int entries, File base,
+                                                 boolean includeSimple) throws Exception {
         ParcelFileDescriptor hold = null;
         try {
             String path;
@@ -2449,7 +2467,7 @@ public class MainActivity extends Activity {
                 path = "/proc/" + android.os.Process.myPid() + "/fd/" + hold.getFd();
             }
             return ArchiveEngine.extractDeepAuto(this, path, name, base, pwds,
-                    MAX_DEPTH, new CbImpl(), entries);
+                    MAX_DEPTH, new CbImpl(), entries, includeSimple);
         } finally {
             if (hold != null) try { hold.close(); } catch (Exception ignored) { }
         }
@@ -2525,7 +2543,7 @@ public class MainActivity extends Activity {
      * 后台线程里等用户输密码：弹窗不重启队列，只让当前这个包暂停。
      * 返回 null 表示用户点了“跳过”。
      */
-    private String askPassword(String name) {
+    private String askPassword(String name, boolean includeSimple) {
         final CountDownLatch latch = new CountDownLatch(1);
         passwordLatch = latch;
         passwordAnswer = null;
@@ -2539,9 +2557,11 @@ public class MainActivity extends Activity {
             input.setSingleLine(true);
             int p = UiKit.dp(this, 16);
             input.setPadding(p, p, p, p);
+            String tried = includeSimple ? "密码本和简单密码池都没能解开这个包。"
+                    : "密码本里没有能解开这个包的密码（也可以在解压页勾选「穷举简单密码」再试）。";
             AlertDialog dlg = new AlertDialog.Builder(this)
                     .setTitle("「" + name + "」需要密码")
-                    .setMessage("密码本和常见密码都没能解开这个包。\n"
+                    .setMessage(tried + "\n"
                             + "输入后会记进密码本，后面的包遇到同一个密码会自动用。\n"
                             + "不确定就点“跳过”，这个包先挂起，其他包继续解，最后统一报告失败。")
                     .setView(input)
@@ -3682,7 +3702,7 @@ public class MainActivity extends Activity {
         box.setPadding(p, p, p, p);
 
         TextView hint = new TextView(this);
-        hint.setText("常见简单密码会在后台自动尝试，不在这里显示；只有真正命中后才记入密码本。");
+        hint.setText("常见简单密码默认不参与轮询；在解压页勾选「穷举简单密码」后才会自动尝试。这里不显示简单密码，只有真正命中后才记入密码本。");
         hint.setTextSize(11);
         hint.setTextColor(UiKit.TEXT_SUB);
         hint.setPadding(0, 0, 0, UiKit.dp(this, 8));
@@ -3792,7 +3812,7 @@ public class MainActivity extends Activity {
         });
         foot.addView(imp);
         TextView simpleCount = new TextView(this);
-        simpleCount.setText("简单密码池 " + PasswordBook.simplePasswords().size() + " 条（隐藏）");
+        simpleCount.setText("简单密码池 " + PasswordBook.simplePasswords().size() + " 条（解压页勾选启用）");
         simpleCount.setTextSize(11);
         simpleCount.setTextColor(UiKit.TEXT_SUB);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,

@@ -415,11 +415,14 @@ class App:
             self.log("未找到 7z 引擎，请把 7z.exe 放到程序目录的 bin 文件夹下。")
 
     # ------------------------------------------------ 候选密码
-    def _candidate_passwords(self):
-        """解压候选：常规密码本（按命中排序）在前，再接运行时简单密码池。
+    def _candidate_passwords(self, include_simple=False):
+        """解压候选：常规密码本（按命中排序）；只有勾选「穷举简单密码」时才接简单密码池。
+        默认不轮询简单密码池，避免批量解压大量压缩包时被上千条候选拖慢。
         简单密码池不写入密码本、不在密码本界面显示；只有真正命中后
         才会通过 _remember_password 记进常规密码本。"""
         cands = list(self.book.ordered())
+        if not include_simple:
+            return cands
         seen = set(cands)
         for p in simple_passwords():
             if p not in seen:
@@ -672,6 +675,12 @@ class App:
             variable=self.del_after_unzip_var,
             command=self._on_del_unzip_toggle)
         self.chk_del_unzip.pack(anchor="w", pady=(6, 0))
+        self.brute_simple_var = tk.BooleanVar(value=False)
+        self.chk_brute_simple = ttk.Checkbutton(
+            side, text="穷举简单密码", variable=self.brute_simple_var)
+        self.chk_brute_simple.pack(anchor="w", pady=(6, 0))
+        ttk.Label(side, text="默认关闭；勾选后额外尝试 000–999、连号、重号等简单密码，大量压缩包会变慢",
+                  foreground=self.P["sub"], wraplength=290, justify="left").pack(anchor="w", pady=(2, 0))
 
         ttk.Label(side, text="双击勾选 · 可拖到桌面或文件夹",
                   foreground=self.P["sub"]).pack(anchor="w", pady=(12, 0))
@@ -1574,7 +1583,7 @@ class App:
         if len(self.batch) > 6:
             self.log(f"  …… 另外 {len(self.batch) - 6} 个")
 
-    def _batch_worker(self, paths, base_dir=""):
+    def _batch_worker(self, paths, base_dir="", include_simple=False):
         """批量：一个包一段总进度，包内再按嵌套层细分"""
         n = len(paths)
         seg = 100.0 / max(1, n)
@@ -1592,15 +1601,29 @@ class App:
             self._push_progress("cur", 0, "")
             self.log(f"[{i + 1}/{n}] {os.path.basename(p)}")
             try:
-                res = self.sz.smart_open(p, self._candidate_passwords())
+                res = self.sz.smart_open(p, self._candidate_passwords(include_simple))
                 if res.get("volume_renamed"):
                     self.log("   分卷文件名带多余文字，已自动整理成标准分卷名")
                 if res.get("mode") == "embedded":
                     self.log("   " + (res.get("message") or "识别到内嵌压缩包"))
                 if PAUSE.is_cancelled():
                     raise TaskCancelled()
+                if res["code"] == ERR_PASSWORD and include_simple:
+                    # 表头加密时打开阶段只试前 24 条；勾了穷举简单密码就交给解压阶段跑完整候选
+                    out = default_out_dir(p, res.get("entries") or [], base_dir=base_dir or None)
+                    got = self._run_deep_extract(out, None, res.get("archive_used") or p, "",
+                                                 show_done=False, base=i * seg, span=seg,
+                                                 first_entries=res.get("entries"),
+                                                 include_simple=True)
+                    if PAUSE.is_cancelled():
+                        raise TaskCancelled()
+                    if got:
+                        ok_n += 1
+                    else:
+                        fails.append((p, self._last_extract_error or "解压失败"))
+                    continue
                 if res["code"] == ERR_PASSWORD:
-                    pwd = self._ask_pwd_loop(p)
+                    pwd = self._ask_pwd_loop(p, include_simple=include_simple)
                     if PAUSE.is_cancelled():
                         raise TaskCancelled()
                     if pwd is None:
@@ -1618,7 +1641,8 @@ class App:
                 got = self._run_deep_extract(out, None, res["archive_used"],
                                              res["matched_password"] or "", show_done=False,
                                              base=i * seg, span=seg,
-                                             first_entries=res.get("entries"))
+                                             first_entries=res.get("entries"),
+                                             include_simple=include_simple)
                 if PAUSE.is_cancelled():
                     raise TaskCancelled()
                 if got:
@@ -1659,12 +1683,13 @@ class App:
                 messagebox.showinfo("完成", f"{ok_n} 个包全部解完，{where}")
         self.msg_q.put(done)
 
-    def _ask_pwd_loop(self, archive):
+    def _ask_pwd_loop(self, archive, include_simple=False):
         """批量解压时只问一次密码；输错/取消只跳过当前包，返回可用密码或 None。"""
         self._last_pwd_reason = ""
-        tip = ("密码本里没有能解开的密码。\n"
-               "请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
-               f"{os.path.basename(archive)}")
+        tip = (("密码本和简单密码池里都没有能解开的密码。\n"
+                if include_simple else "密码本里没有能解开的密码。\n")
+               + "请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
+               + f"{os.path.basename(archive)}")
         np = self._ask_pwd_from_worker(tip)
         if np is None:
             self._last_pwd_reason = "没有输入密码"
@@ -1704,7 +1729,9 @@ class App:
                     return
             except Exception:
                 pass
-        threading.Thread(target=self._open_worker, args=(path,), daemon=True).start()
+        threading.Thread(target=self._open_worker,
+                         args=(path, bool(self.brute_simple_var.get())),
+                         daemon=True).start()
 
     def _open_pkg_worker(self, path: str):
         """壁纸包：只列表，不解压，等用户点全部解压再动手"""
@@ -1729,8 +1756,8 @@ class App:
             self.log(f"打开壁纸包 {os.path.basename(path)}：{len(ents)} 项")
         self.msg_q.put(_do)
 
-    def _open_worker(self, path: str):
-        res = self.sz.smart_open(path, self._candidate_passwords())
+    def _open_worker(self, path: str, include_simple=False):
+        res = self.sz.smart_open(path, self._candidate_passwords(include_simple))
         if res["code"] == ERR_PASSWORD:
             # 表头加密：内容列不出来，但不该说「解不开」，等着要密码就行
             self.archive = path
@@ -1970,10 +1997,14 @@ class App:
     def do_extract(self, all_items=False):
         if self.batch and all_items:
             # 一次选了多个包：各自解到各自的文件夹
+            include_simple = bool(self.brute_simple_var.get())
+            if include_simple:
+                self.log("已勾选「穷举简单密码」：密码本没命中时会继续尝试简单密码池，压缩包多时会慢一些")
             self.busy(True)
             self._push_progress("total", 0, "开始")
             threading.Thread(target=self._batch_worker,
-                             args=(list(self.batch), self._default_unzip_base()), daemon=True).start()
+                             args=(list(self.batch), self._default_unzip_base(), include_simple),
+                             daemon=True).start()
             return
         if not self.archive:
             messagebox.showinfo("提示", "先选一个压缩包")
@@ -1995,17 +2026,21 @@ class App:
                     "只有校验通过才会删除原压缩包：\n"
                     f"{os.path.basename(str(self.archive_used))}\n\n继续吗？"):
                 return
+        include_simple = bool(self.brute_simple_var.get())
+        if include_simple:
+            self.log("已勾选「穷举简单密码」：密码本没命中时会继续尝试简单密码池，压缩包多时会慢一些")
         self.log(f"开始解压 {len(items) if items else '全部'} 项 → {out}")
         self.busy(True)
         self._reset_progress()
         threading.Thread(target=self._extract_worker,
                          args=(out, items, self.archive_used, self.password,
-                               list(self.entries) if self.entries else None),
+                               list(self.entries) if self.entries else None, include_simple),
                          daemon=True).start()
 
     MAX_DEPTH = 5
 
-    def _extract_worker(self, out, items, archive_used, password, first_entries=None):
+    def _extract_worker(self, out, items, archive_used, password, first_entries=None,
+                        include_simple=False):
         """解压线程入口：一路递归解到底。收工时把这次任务产生的中间文件清干净。"""
         mark = temp_mark()
         cancelled = False
@@ -2013,7 +2048,7 @@ class App:
             PAUSE.check_cancelled()
             # 浏览时剥出来的内层包可能已经被清掉了（比如上次任务收尾），重新剥一次
             if not archive_used or not os.path.isfile(archive_used):
-                res = self.sz.smart_open(self.archive, self._candidate_passwords(), dest=out)
+                res = self.sz.smart_open(self.archive, self._candidate_passwords(include_simple), dest=out)
                 if PAUSE.is_cancelled():
                     raise TaskCancelled()
                 if res["code"] == OK and res["archive_used"]:
@@ -2022,7 +2057,8 @@ class App:
                     self.password = res["matched_password"] or self.password
                     first_entries = res.get("entries") or first_entries
             self._run_deep_extract(out, items, archive_used, password,
-                                   first_entries=first_entries)
+                                   first_entries=first_entries,
+                                   include_simple=include_simple)
         except TaskCancelled:
             cancelled = True
         except Exception:
@@ -2043,7 +2079,7 @@ class App:
             self._finish_cancelled("解压")
 
     def _run_deep_extract(self, out, items, archive_used, password, show_done=True,
-                          base=0.0, span=100.0, first_entries=None):
+                          base=0.0, span=100.0, first_entries=None, include_simple=False):
         """逐层解开：每解完一层就扫产物，还有压缩包就继续解，中间包解完就删。
         可取消。
         最多 5 层，防止无限套娃。返回 True 表示这一包成功。"""
@@ -2100,7 +2136,8 @@ class App:
                 dual = self._mk_dual_progress(pkg=os.path.basename(arc),
                                               base=l_base + l_span * i_arc / n_arc,
                                               span=l_span / n_arc)
-                ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual)
+                ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual,
+                                                  include_simple=include_simple)
                 if PAUSE.is_cancelled():
                     raise TaskCancelled()
                 if not ok:
@@ -2255,16 +2292,16 @@ class App:
         return (files or None), nf, nb
 
     def _pwd_try_logger(self, total):
-        """候选密码很多（常规密码本 + 内置简单密码池）时，轮询过程中每 200 条报一次进度。"""
+        """候选密码很多（例如勾选「穷举简单密码」后）时，轮询过程中每 200 条报一次进度。"""
         if total <= 40:
             return None
 
         def on_try(i, n, _pwd):
             if i == 0 or (i + 1) % 200 == 0:
-                self.log(f"   正在拿密码本逐个校验密码（第 {i + 1}/{n} 条）…")
+                self.log(f"   正在逐个尝试候选密码（第 {i + 1}/{n} 条）…")
         return on_try
 
-    def _extract_one_layer(self, archive, dst, items, progress=None):
+    def _extract_one_layer(self, archive, dst, items, progress=None, include_simple=False):
         """解一层。密码本没命中就弹框问用户，输对了自动存进密码本。返回 (成功?, 密码)"""
         PAUSE.check_cancelled()
         self._last_pwd_reason = ""
@@ -2302,8 +2339,9 @@ class App:
                 st["name"] = os.path.basename(name.replace("\\", "/"))
             _emit()
 
-        # 候选密码 = 常规密码本 + 运行时简单密码池 + 同目录说明文件里写的「解压码：xxx」
-        cands = self._candidate_passwords()
+        # 候选密码 = 常规密码本（默认）或常规密码本 + 简单密码池（勾选穷举时）
+        #            + 同目录说明文件里写的「解压码：xxx」
+        cands = self._candidate_passwords(include_simple)
         try:
             hints = scan_password_hints(os.path.dirname(os.path.abspath(archive)))
         except Exception:
@@ -2321,9 +2359,10 @@ class App:
         pwd_counted = False
 
         if code == ERR_PASSWORD:
-            tip = ("密码本里没有能解开的密码。\n"
-                   f"请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
-                   f"{os.path.basename(archive)}")
+            tip = (("密码本和简单密码池里都没有能解开的密码。\n"
+                    if include_simple else "密码本里没有能解开的密码。\n")
+                   + f"请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
+                   + f"{os.path.basename(archive)}")
             newpwd = self._ask_pwd_from_worker(tip)
             if PAUSE.is_cancelled():
                 raise TaskCancelled()
@@ -3147,7 +3186,7 @@ endlocal
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v2.10.7（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 内嵌压缩包 / 文件夹批量 / 混合分卷 / 单文件压缩包）"),
+            ("版本", "v2.10.8（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 内嵌压缩包 / 文件夹批量 / 混合分卷 / 单文件压缩包 / 穷举简单密码）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),

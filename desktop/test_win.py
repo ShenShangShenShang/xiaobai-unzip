@@ -113,6 +113,7 @@ check("密码本解开加密包", code == OK and pwd == "MyPwd2026", f"{code}/{p
 
 print("\n=== 12. 密码本 ===")
 pb = PasswordBook(os.path.join(WORK, "passwords.json"))
+pb.items = []
 pb.add("MyPwd2026", "测试")
 pb.hit("MyPwd2026")
 pb2 = PasswordBook(os.path.join(WORK, "passwords.json"))

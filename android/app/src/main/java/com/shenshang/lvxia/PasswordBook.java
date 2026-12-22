@@ -25,8 +25,9 @@ import java.util.Set;
  * 密码本：本地保存常用密码，解压时按顺序自动轮询。
  * 桌面版免费工具只能存一条密码，这里是多条 —— 手机版保留这个核心卖点。
  *
- * 普通密码带备注、命中次数、最近命中时间；常见简单密码池只在后台参与轮询，
- * 不写进密码本、不在界面显示，只有真正命中并解压成功后才记入普通密码本。
+ * 普通密码带备注、命中次数、最近命中时间；常见简单密码池默认不参与轮询，
+ * 只有解压页勾选「穷举简单密码」后才追加，且不写进密码本、不在界面显示，
+ * 只有真正命中并解压成功后才记入普通密码本。
  */
 public class PasswordBook {
 
@@ -295,11 +296,17 @@ public class PasswordBook {
         if (p != null && !p.isEmpty() && seen.add(p)) out.add(p);
     }
 
-    /** 轮询候选 = 常规密码本（按顺序） + 简单密码池（去重，不落盘） */
-    public synchronized List<String> allCandidates() {
+    /** 轮询候选 = 常规密码本（按顺序）；includeSimple 为 true 时再追加简单密码池（去重，不落盘） */
+    public synchronized List<String> candidates(boolean includeSimple) {
+        if (!includeSimple) return ordered();
         LinkedHashSet<String> set = new LinkedHashSet<>(ordered());
         set.addAll(simplePasswords());
         return new ArrayList<>(set);
+    }
+
+    /** 兼容旧调用：完整候选（常规密码本 + 简单密码池） */
+    public synchronized List<String> allCandidates() {
+        return candidates(true);
     }
 
     /**

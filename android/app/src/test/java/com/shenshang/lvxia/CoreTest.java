@@ -134,6 +134,23 @@ public class CoreTest {
     }
 
     @Test
+    public void candidates_withoutSimple_onlyRegularBook() {
+        PasswordBook b = new PasswordBook(app());
+        b.clear();
+        b.add("myOwnPwd", "常用");
+        java.util.List<String> off = b.candidates(false);
+        assertEquals(1, off.size());
+        assertEquals("myOwnPwd", off.get(0));
+        assertFalse("未勾选穷举时不能带简单密码池", off.contains("742"));
+
+        java.util.List<String> on = b.candidates(true);
+        assertTrue(on.contains("myOwnPwd"));
+        assertTrue(on.contains("742"));
+        assertEquals("allCandidates 应等于勾选后的完整候选", on, b.allCandidates());
+        b.clear();
+    }
+
+    @Test
     public void simplePool_notStoredInBook_untilMatched() {
         PasswordBook b = new PasswordBook(app());
         b.clear();

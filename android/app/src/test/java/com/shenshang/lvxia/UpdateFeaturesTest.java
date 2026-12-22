@@ -9,6 +9,7 @@ import android.app.Application;
 import android.net.Uri;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.TextView;
 
@@ -319,6 +320,14 @@ public class UpdateFeaturesTest {
         assertTrue(dump.contains("本次解压到"));
         assertTrue(dump.contains("解压后校验"));
         assertTrue(dump.contains("校验通过后删除原压缩包"));
+        assertTrue(dump.contains("穷举简单密码"));
+
+        Field bf = MainActivity.class.getDeclaredField("chkBruteSimple");
+        bf.setAccessible(true);
+        CheckBox brute = (CheckBox) bf.get(a);
+        assertNotNull(brute);
+        assertEquals("穷举简单密码", brute.getText().toString());
+        assertFalse("穷举简单密码默认必须不勾选", brute.isChecked());
 
         Field uf = MainActivity.class.getDeclaredField("unzipDefaultEdit");
         uf.setAccessible(true);

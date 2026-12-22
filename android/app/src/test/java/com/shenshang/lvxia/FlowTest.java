@@ -11,6 +11,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Looper;
 import android.view.View;
+import android.widget.CheckBox;
 import android.widget.TextView;
 
 import org.junit.Test;
@@ -153,6 +154,75 @@ public class FlowTest {
         // 结束后才弹失败汇总
         AlertDialog summary = (AlertDialog) ShadowDialog.getLatestDialog();
         assertNotNull("应该弹失败汇总", summary);
+    }
+
+    @Test
+    public void 默认不勾选穷举简单密码_简单密码包会弹密码框() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        PasswordBook book = (PasswordBook) field(a, "pwdBook");
+        book.clear();
+        CheckBox brute = (CheckBox) field(a, "chkBruteSimple");
+        assertNotNull(brute);
+        assertFalse("穷举简单密码默认必须不勾选", brute.isChecked());
+
+        File src = sample("simple123.7z");
+        Method startInternal = MainActivity.class.getDeclaredMethod(
+                "startQueueInternal", java.util.List.class);
+        startInternal.setAccessible(true);
+        startInternal.invoke(a, Collections.singletonList(Uri.fromFile(src)));
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull(worker);
+        for (int i = 0; i < 100; i++) {
+            ShadowLooper.shadowMainLooper().idle();
+            Object pd = field(a, "passwordDialog");
+            if (pd instanceof AlertDialog && ((AlertDialog) pd).isShowing()) break;
+            Thread.sleep(50);
+        }
+        ShadowLooper.shadowMainLooper().idle();
+        AlertDialog dlg = (AlertDialog) field(a, "passwordDialog");
+        assertNotNull("未勾选时不应该自动尝试简单密码，应弹密码框；workerAlive=" + worker.isAlive()
+                + " log=" + ((TextView) field(a, "tvLog")).getText(), dlg);
+        assertTrue("等待密码时线程应该还活着", worker.isAlive());
+        dlg.dismiss();
+        ShadowLooper.shadowMainLooper().idle();
+        worker.join(30_000);
+        assertFalse("关闭密码框后不应该卡住", worker.isAlive());
+    }
+
+    @Test
+    public void 勾选穷举简单密码_自动解开简单密码包() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        PasswordBook book = (PasswordBook) field(a, "pwdBook");
+        book.clear();
+        CheckBox brute = (CheckBox) field(a, "chkBruteSimple");
+        assertNotNull(brute);
+        brute.setChecked(true);
+
+        File src = sample("simple123.7z");
+        Method startInternal = MainActivity.class.getDeclaredMethod(
+                "startQueueInternal", java.util.List.class);
+        startInternal.setAccessible(true);
+        startInternal.invoke(a, Collections.singletonList(Uri.fromFile(src)));
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull(worker);
+        worker.join(30_000);
+        assertFalse("解压不应卡住", worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        assertTrue("勾选后不应再弹密码框，实际弹了：" + ShadowDialog.getLatestDialog()
+                        + " title=" + ((TextView) field(a, "tvResultTitle")).getText()
+                        + " log=" + ((TextView) field(a, "tvLog")).getText(),
+                ShadowDialog.getLatestDialog() == null);
+        View resultCard = (View) field(a, "resultCard");
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals(View.VISIBLE, resultCard.getVisibility());
+        assertEquals("解压完成", title.getText().toString());
+
+        File outRoot = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS), "小白解压");
+        File got = new File(outRoot, "simple123/hello.txt");
+        assertTrue("解压产物应存在：" + got.getAbsolutePath(), got.isFile());
+        assertTrue("命中的简单密码应记进常规密码本", book.ordered().contains("123"));
     }
 
     @Test

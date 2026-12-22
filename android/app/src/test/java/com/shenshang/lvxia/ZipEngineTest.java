@@ -106,6 +106,24 @@ public class ZipEngineTest {
     }
 
     @Test
+    public void 未勾选不试简单密码_勾选后才解开简单密码包() throws Exception {
+        PasswordBook b = new PasswordBook(RuntimeEnvironment.getApplication());
+        b.clear();
+        File src = sample("simple742.zip");
+        File outOff = Files.createTempDirectory("lvxia-simple-zip-off").toFile();
+        ArchiveEngine.LayerResult off = ZipEngine.extract(src, outOff, b.candidates(false), new Cb());
+        assertEquals("未勾选时不能尝试简单密码池", ArchiveEngine.ERR_PASSWORD, off.code);
+        assertFalse(new File(outOff, "hello.txt").exists());
+
+        File outOn = Files.createTempDirectory("lvxia-simple-zip-on").toFile();
+        ArchiveEngine.LayerResult on = ZipEngine.extract(src, outOn, b.candidates(true), new Cb());
+        assertEquals("勾选后应该用简单密码解开", ArchiveEngine.OK, on.code);
+        assertEquals("742", on.matchedPassword);
+        assertTrue(new File(outOn, "hello.txt").isFile());
+        b.clear();
+    }
+
+    @Test
     public void 取消解压会清掉当前半成品和新建目录() throws Exception {
         File tmp = Files.createTempDirectory("lvxia-cancel-src").toFile();
         File zip = new File(tmp, "sample.zip");
