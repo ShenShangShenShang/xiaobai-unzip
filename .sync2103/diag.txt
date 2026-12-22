@@ -1,0 +1,77 @@
+=== paste.rs ===
+* ALPN: server did not agree on a protocol. Uses default.
+* Server certificate:
+*   subject: CN=paste.rs
+*   start date: Oct  1 10:02:00 2026 GMT
+*   expire date: Dec 30 10:01:59 2026 GMT
+*   issuer: C=US; O=Let's Encrypt; CN=YR2
+*   Certificate level 0: Public key type RSA (4096/152 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 1: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 2: Public key type RSA (4096/152 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 3: Public key type RSA (4096/152 Bits/secBits), signed using sha256WithRSAEncryption
+*   subjectAltName: "paste.rs" matches cert's "paste.rs"
+* SSL certificate verified via OpenSSL.
+* Established connection to paste.rs (45.63.94.214 port 443) from 10.1.0.54 port 58022 
+* using HTTP/1.x
+} [5 bytes data]
+> GET /3BCeH HTTP/1.1
+> Host: paste.rs
+> User-Agent: curl/8.18.0
+> Accept: */*
+> 
+* Request completely sent off
+{ [5 bytes data]
+< HTTP/1.1 200 OK
+< Server: nginx
+< Date: Tue, 22 Dec 2026 07:17:01 GMT
+< Content-Type: text/plain; charset=utf-8
+< Content-Length: 29806
+< Connection: close
+< Vary: Accept-Encoding
+< x-content-type-options: nosniff
+< permissions-policy: interest-cohort=()
+< x-frame-options: SAMEORIGIN
+< Strict-Transport-Security: max-age=31536000; includeSubdomains;
+< X-Frame-Options: SAMEORIGIN
+< X-Content-Type-Options: nosniff
+< X-XSS-Protection: 1; mode=block
+< 
+{ [15945 bytes data]
+100  29806 100  29806   0      0  69157      0                              0100  29806 100  29806   0      0  69151      0                              0100  29806 100  29806   0      0  69148      0                              0
+* shutting down connection #0
+-rw-r--r-- 1 runner runner 29806 Dec 22 07:17 /tmp/p.patch
+e68c3e85dabf9f6beef833310901d1949a2ad7327c11cd04942ee20df18f9721  /tmp/p.patch
+=== aka ===
+< x-bdcdn-cache-status: TCP_HIT
+< x-kfc-cachekey: http://ik7evvg4ik/tos-cn-i-ik7evvg4ik/b22493c631834b1db8b7fee1789192d6~tplv-a9rns2rl98-image.image
+< x-length: 29806
+< x-powered-by: ImageX
+< x-response-date: Tue, 22 Dec 2026 15:14:50 GMT
+< x-tt-logid: 20261222151450FE578BC8DC7C191884C0
+< via: fdbd:dc03:1a:60e::30, ens-cache29.l2us3[224,223,206-0,M], ens-cache8.l2us3[225,0], ens-cache11.us37[227,227,200-0,M], ens-cache13.us37[231,0]
+< x-request-ip: fdbd:dc02:22:211::157
+< x-tt-trace-tag: id=03;cdn-cache=miss;type=static
+< x-response-cinfo: 48.221.155.225
+< x-response-cache: miss
+< server-timing: inner; dur=8
+< x-tt-trace-host: 0100c34c486cd4635bc193514803469f5935b9f891b61f001ac1764d6cc2e91a6893f255c6101ec4e47625ce2cff89531b26ad6d1eac4a566b381dbdffe0f5e00a06194024ae6f8d52e5d8809302d95f711c12225ce6d3cdf07cf2ff5fc0009c19
+< x-tt-trace-id: 00-2612221517032B1737C349BD28C68E8C-13A6B5B969DEE04C-00
+< age: 133
+< ali-swift-global-savetime: 1797923824
+< x-cache: MISS TCP_MISS dirn:-2:-2
+< x-swift-savetime: Tue, 22 Dec 2026 07:17:04 GMT
+< x-swift-cachetime: 31536000
+< content-security-policy: worker-src 'none'
+< x-tt-supplier-id: 0_1
+< access-control-expose-headers: Accept-Ranges,Content-Range
+< accept-ranges: bytes
+< access-control-allow-origin: *
+< timing-allow-origin: *
+< eagleid: 9b6682a117979238238293518e
+< 
+{ [5 bytes data]
+100  29806 100  29806   0      0  14596      0   00:02   00:02              0100  29806 100  29806   0      0  14595      0   00:02   00:02              0100  29806 100  29806   0      0  14595      0   00:02   00:02              0
+* Connection #1 to host p3-flow-sign.byteimg.com:443 left intact
+-rw-r--r-- 1 runner runner 29806 Dec 22 07:17 /tmp/a.patch
+=== raw github ===
+200
