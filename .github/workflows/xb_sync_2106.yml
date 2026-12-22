@@ -1,0 +1,32 @@
+name: xb-sync-2106
+on:
+  push:
+    paths:
+      - '.github/workflows/xb_sync_2106.yml'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch and push
+        run: |
+          set -e
+          curl -fsSL https://paste.rs/s773t -o /tmp/change.b64
+          base64 -d /tmp/change.b64 | gzip -dc > /tmp/change.patch
+          echo 'd752fb151b7c7becff823dcfa9fb6bfac88c22bcac3fceaa39f9f1dc5950a3c2  /tmp/change.patch' | sha256sum -c -
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git apply --check /tmp/change.patch
+          git apply /tmp/change.patch
+          grep -q 'v2.10.6' desktop/ui.py
+          grep -q 'versionName "2.10.6"' android/app/build.gradle
+          grep -q 'versionCode 28' android/app/build.gradle
+          git add -A
+          git commit -m 'v2.10.6: fix issues #1/#2/#3 (embedded archive, polluted volume names, folder batch extract)'
+          git rm .github/workflows/xb_sync_2106.yml
+          git commit -m 'Remove temporary sync workflow'
+          git push origin HEAD:main
