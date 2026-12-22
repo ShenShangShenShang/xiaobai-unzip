@@ -79,6 +79,9 @@ public final class ArchiveEngine {
         void onMatchedPassword(String pwd);
         boolean isCancelled();
         default void onPercent(int percent) { }
+        /** 外部 7-Zip 子进程启动/结束，暂停时可借此挂起子进程。 */
+        default void onProcessStart(Process p) { }
+        default void onProcessEnd(Process p) { }
     }
 
     public static class Info {
@@ -568,6 +571,8 @@ public final class ArchiveEngine {
                 if (inner != null) inner.onMatchedPassword(pwd);
             }
             public boolean isCancelled() { return inner != null && inner.isCancelled(); }
+            public void onProcessStart(Process p) { if (inner != null) inner.onProcessStart(p); }
+            public void onProcessEnd(Process p) { if (inner != null) inner.onProcessEnd(p); }
             public void onPercent(int percent) { if (inner != null) inner.onPercent(percent); }
         };
     }

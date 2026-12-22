@@ -199,6 +199,8 @@ public final class SevenZip {
             pb.environment().put("TMPDIR", tempDir != null ? tempDir.getAbsolutePath()
                     : (parent == null ? "/tmp" : parent.getAbsolutePath()));
             p = pb.start();
+            if (cb != null) cb.onProcessStart(p);
+            if (zipCb != null) zipCb.onProcessStart(p);
 
             BufferedReader br = new BufferedReader(
                     new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
@@ -283,6 +285,8 @@ public final class SevenZip {
             r.message = t.getMessage() == null ? t.toString() : t.getMessage();
             return r;
         } finally {
+            if (cb != null) cb.onProcessEnd(p);
+            if (zipCb != null) zipCb.onProcessEnd(p);
             if (p != null) try { p.destroy(); } catch (Exception ignored) { }
         }
     }
@@ -490,6 +494,12 @@ public final class SevenZip {
                 }
                 @Override public boolean isCancelled() {
                     return cb != null && cb.isCancelled();
+                }
+                @Override public void onProcessStart(Process p) {
+                    if (cb != null) cb.onProcessStart(p);
+                }
+                @Override public void onProcessEnd(Process p) {
+                    if (cb != null) cb.onProcessEnd(p);
                 }
             }, total, inDir, tmpDir);
 

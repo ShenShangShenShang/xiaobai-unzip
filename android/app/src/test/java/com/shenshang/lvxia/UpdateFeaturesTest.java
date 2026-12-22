@@ -215,6 +215,49 @@ public class UpdateFeaturesTest {
     }
 
     @Test
+    public void pauseButton_togglesAndBlocksJavaLoops() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        java.lang.reflect.Field bpf = MainActivity.class.getDeclaredField("btnPause");
+        bpf.setAccessible(true);
+        android.widget.TextView btnPause = (android.widget.TextView) bpf.get(a);
+        assertNotNull("任务卡里应该有暂停按钮", btnPause);
+        assertEquals("暂停", btnPause.getText().toString());
+        assertEquals(android.view.View.GONE, btnPause.getVisibility());
+
+        Thread dummy = new Thread(() -> {
+            try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
+        });
+        dummy.start();
+        java.lang.reflect.Field wf = MainActivity.class.getDeclaredField("worker");
+        wf.setAccessible(true);
+        wf.set(a, dummy);
+
+        java.lang.reflect.Method toggle = MainActivity.class.getDeclaredMethod("togglePause");
+        toggle.setAccessible(true);
+        toggle.invoke(a);
+        java.lang.reflect.Field pf = MainActivity.class.getDeclaredField("paused");
+        pf.setAccessible(true);
+        assertTrue("点暂停后 paused 应为 true", (Boolean) pf.get(a));
+        assertEquals("继续", btnPause.getText().toString());
+
+        java.lang.reflect.Method waitM = MainActivity.class.getDeclaredMethod("waitIfPaused");
+        waitM.setAccessible(true);
+        Thread waiter = new Thread(() -> {
+            try { waitM.invoke(a); } catch (Throwable ignored) { }
+        });
+        waiter.start();
+        waiter.join(180);
+        assertTrue("暂停时 Java 引擎的循环应被卡住", waiter.isAlive());
+
+        toggle.invoke(a);
+        waiter.join(1500);
+        assertFalse("点继续后循环应恢复", waiter.isAlive());
+        assertFalse((Boolean) pf.get(a));
+        assertEquals("暂停", btnPause.getText().toString());
+        dummy.interrupt();
+    }
+
+    @Test
     public void ui_hasSeparateDefaultAndThisDirsAndChecks() throws Exception {
         MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
         String dump = dumpText(a.getWindow().getDecorView());

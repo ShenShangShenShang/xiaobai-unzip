@@ -52,7 +52,7 @@ except Exception:
 from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, Entry,
                   find_archives_in, out_dir_for, delete_with_volumes,
                   scan_password_hints, first_volume, split_volume, simple_passwords,
-                  cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since)
+                  cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since, PAUSE)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
 # 进阶版才带壁纸包解析（Wallpaper Engine 的 scene.pkg）；精简版不导入
@@ -675,6 +675,10 @@ class App:
         self.btn_part = self._rb(acts, "解压选中", self.do_extract,
                                  height=40, width=296, font_size=12, bold=True)
         self.btn_part.pack(fill="x", pady=(9, 0))
+        self.btn_pause_unzip = self._rb(acts, "暂停", self.toggle_pause,
+                                        height=34, width=296, font_size=11)
+        self.btn_pause_unzip.pack(fill="x", pady=(9, 0))
+        self.btn_pause_unzip.configure(state="disabled")
 
         # 右列：列表顶边与左列按钮齐平，状态行压到列表下方
         right = ttk.Frame(body)
@@ -845,6 +849,10 @@ class App:
         self.btn_zip = self._rb(acts, "开始压缩", self.do_compress, "primary",
                                 height=48, width=296, font_size=13, bold=True)
         self.btn_zip.pack(fill="x")
+        self.btn_pause_zip = self._rb(acts, "暂停", self.toggle_pause,
+                                      height=34, width=296, font_size=11)
+        self.btn_pause_zip.pack(fill="x", pady=(9, 0))
+        self.btn_pause_zip.configure(state="disabled")
 
         # 右列：待压缩列表
         right = ttk.Frame(body)
@@ -1129,6 +1137,10 @@ class App:
     def _quit_app(self):
         self._quit_flag = True
         try:
+            PAUSE.resume()
+        except Exception:
+            pass
+        try:
             if self._tray is not None:
                 self._tray.stop()
         except Exception:
@@ -1156,6 +1168,27 @@ class App:
             self.log_text.configure(state="disabled")
         self.msg_q.put(_do)
 
+    def _sync_pause_buttons(self):
+        text = "继续" if PAUSE.is_paused() else "暂停"
+        for name in ("btn_pause_unzip", "btn_pause_zip"):
+            w = getattr(self, name, None)
+            if w is not None:
+                try:
+                    w.configure(text=text)
+                except Exception:
+                    pass
+
+    def toggle_pause(self):
+        if not getattr(self, "_busy", False):
+            return
+        if PAUSE.is_paused():
+            PAUSE.resume()
+            self.log("已继续。")
+        else:
+            PAUSE.pause()
+            self.log("已暂停，点「继续」恢复。")
+        self._sync_pause_buttons()
+
     def busy(self, on: bool):
         st = "disabled" if on else "normal"
 
@@ -1166,6 +1199,14 @@ class App:
                 if w is not None:
                     try:
                         w.configure(state=st)
+                    except Exception:
+                        pass
+            PAUSE.resume()
+            for name in ("btn_pause_unzip", "btn_pause_zip"):
+                w = getattr(self, name, None)
+                if w is not None:
+                    try:
+                        w.configure(state="normal" if on else "disabled", text="暂停")
                     except Exception:
                         pass
             if not on:
@@ -2225,6 +2266,7 @@ class App:
         h = hashlib.sha256()
         with open(path, "rb") as f:
             while True:
+                PAUSE.wait_if_paused()
                 b = f.read(1024 * 1024 * 4)
                 if not b:
                     break
@@ -2746,7 +2788,7 @@ endlocal
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v2.10.2（解压 / 压缩 / 密码本 / 壁纸包）"),
+            ("版本", "v2.10.3（解压 / 压缩 / 密码本 / 暂停 / 壁纸包）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),

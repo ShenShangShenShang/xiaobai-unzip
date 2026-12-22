@@ -46,6 +46,8 @@ public final class CompressEngine {
         void onProgress(long done, long total, String name);
         void onLog(String line);
         boolean isCancelled();
+        default void onProcessStart(Process p) { }
+        default void onProcessEnd(Process p) { }
     }
 
     public static class Item {

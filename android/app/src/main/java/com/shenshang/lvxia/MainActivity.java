@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.system.Os;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -100,10 +101,14 @@ public class MainActivity extends Activity {
     private boolean historySynced = false;
     private TextView tvTaskName, tvTaskMeta, tvEntryLabel, tvLog, tvResultTitle, tvResultPath;
     private UiKit.Bar barTotal, barFile;
-    private TextView btnCancel;
+    private TextView btnCancel, btnPause;
 
     // 状态
     private volatile boolean cancelled;
+    private volatile boolean paused;
+    private final Object pauseLock = new Object();
+    private final Object procLock = new Object();
+    private Process activeProcess;
     private Thread worker;
     private File lastResultDir;
     private File lastSingleFile;
@@ -396,15 +401,26 @@ public class MainActivity extends Activity {
         logScroll.addView(tvLog);
         taskCard.addView(logScroll, logLp);
 
+        btnPause = UiKit.smallButton(this, "暂停");
+        btnPause.setOnClickListener(v -> togglePause());
+        btnPause.setVisibility(View.GONE);
         btnCancel = UiKit.smallButton(this, "取消");
         btnCancel.setOnClickListener(v -> {
+            paused = false;
+            resumeActiveProcess();
+            synchronized (pauseLock) { pauseLock.notifyAll(); }
             cancelled = true;
+            btnPause.setText("暂停");
             releasePasswordWait();
             appendLog("正在取消…");
         });
         LinearLayout cancelRow = new LinearLayout(this);
         cancelRow.setGravity(Gravity.END);
         cancelRow.setPadding(0, UiKit.dp(this, 10), 0, 0);
+        LinearLayout.LayoutParams pauseLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pauseLp.rightMargin = UiKit.dp(this, 8);
+        cancelRow.addView(btnPause, pauseLp);
         cancelRow.addView(btnCancel);
         taskCard.addView(cancelRow);
         taskCard.setVisibility(View.GONE);
@@ -1331,6 +1347,148 @@ public class MainActivity extends Activity {
                 doVerify, doDelete, doSum, srcUris, treeUris, localRoots);
     }
 
+    private void togglePause() {
+        if (worker == null || !worker.isAlive() || cancelled) return;
+        if (!paused) {
+            paused = true;
+            suspendActiveProcess();
+            btnPause.setText("继续");
+            appendLog("已暂停，点「继续」恢复。");
+        } else {
+            paused = false;
+            resumeActiveProcess();
+            synchronized (pauseLock) { pauseLock.notifyAll(); }
+            btnPause.setText("暂停");
+            appendLog("继续…");
+        }
+    }
+
+    /** Java 引擎在循环里调用 Cb.isCancelled()，顺便在这里阻塞实现暂停。 */
+    private void waitIfPaused() {
+        if (!paused) return;
+        synchronized (pauseLock) {
+            while (paused && !cancelled) {
+                try { pauseLock.wait(150); } catch (InterruptedException ignored) { }
+            }
+        }
+    }
+
+    private void onWorkerProcess(Process p, boolean start) {
+        if (start) {
+            synchronized (procLock) { activeProcess = p; }
+            if (paused && !cancelled) suspendProcess(p, true);
+        } else {
+            synchronized (procLock) {
+                if (activeProcess == p) activeProcess = null;
+            }
+        }
+    }
+
+    private void suspendActiveProcess() {
+        Process p;
+        synchronized (procLock) { p = activeProcess; }
+        if (p != null) suspendProcess(p, true);
+    }
+
+    private void resumeActiveProcess() {
+        Process p;
+        synchronized (procLock) { p = activeProcess; }
+        if (p != null) suspendProcess(p, false);
+    }
+
+    /** 7zzs 是外部进程，纯 Java 循环里的暂停标志拦不住它，直接给它发 SIGSTOP / SIGCONT。 */
+    private static void suspendProcess(Process p, boolean pause) {
+        if (p == null) return;
+        try {
+            long pid = -1;
+            Class<?> c = p.getClass();
+            while (c != null && pid <= 0) {
+                try {
+                    java.lang.reflect.Method m = c.getDeclaredMethod("pid");
+                    m.setAccessible(true);
+                    Object v = m.invoke(p);
+                    if (v instanceof Number) pid = ((Number) v).longValue();
+                } catch (Throwable ignored) { }
+                if (pid <= 0) {
+                    try {
+                        java.lang.reflect.Field f = c.getDeclaredField("pid");
+                        f.setAccessible(true);
+                        Object v = f.get(p);
+                        if (v instanceof Number) pid = ((Number) v).longValue();
+                    } catch (Throwable ignored) { }
+                }
+                c = c.getSuperclass();
+            }
+            if (pid <= 0) pid = find7zzsChildPid();
+            if (pid > 0) Os.kill((int) pid, pause ? 19 : 18);   // SIGSTOP / SIGCONT
+        } catch (Throwable ignored) { }
+    }
+
+    /** 旧系统拿不到 Process.pid 时的兜底：在 /proc 里找本进程的 7zzs 子进程。 */
+    private static long find7zzsChildPid() {
+        try {
+            int self = android.os.Process.myPid();
+            File[] dirs = new File("/proc").listFiles();
+            if (dirs == null) return -1;
+            for (File d : dirs) {
+                String n = d.getName();
+                if (n.isEmpty()) continue;
+                boolean digits = true;
+                for (int i = 0; i < n.length(); i++) {
+                    char c = n.charAt(i);
+                    if (c < '0' || c > '9') { digits = false; break; }
+                }
+                if (!digits) continue;
+                try {
+                    String stat = readSmallFile(new File(d, "stat"));
+                    int rp = stat.lastIndexOf(')');
+                    if (rp < 0 || rp + 2 >= stat.length()) continue;
+                    String[] rest = stat.substring(rp + 2).trim().split("\\s+");
+                    if (rest.length < 2) continue;
+                    if (Integer.parseInt(rest[1]) != self) continue;
+                    String cmd = readSmallFile(new File(d, "cmdline"));
+                    if (cmd.contains("7zzs") || stat.substring(0, rp).contains("7zzs")) {
+                        return Long.parseLong(n);
+                    }
+                } catch (Throwable ignored) { }
+            }
+        } catch (Throwable ignored) { }
+        return -1;
+    }
+
+    private static String readSmallFile(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] b = new byte[1024];
+            int n = in.read(b);
+            return n <= 0 ? "" : new String(b, 0, n, StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** 开始新任务前把正在跑的旧任务停掉并解除暂停，避免卡在暂停门里。 */
+    private void forceStopCurrent() {
+        paused = false;
+        resumeActiveProcess();
+        synchronized (pauseLock) { pauseLock.notifyAll(); }
+        cancelled = true;
+    }
+
+    private void showTaskButtons() {
+        paused = false;
+        synchronized (procLock) { activeProcess = null; }
+        btnPause.setText("暂停");
+        btnPause.setVisibility(View.VISIBLE);
+        btnCancel.setVisibility(View.VISIBLE);
+    }
+
+    private void hideTaskButtons() {
+        paused = false;
+        btnPause.setText("暂停");
+        btnPause.setVisibility(View.GONE);
+        btnCancel.setVisibility(View.GONE);
+    }
+
     private void startCompress(String base, String fmt, int lv, long vol, String pwd,
                                List<CompressEngine.Item> items, int layers) {
         startCompress(base, fmt, lv, vol, pwd, items, layers, compThreads,
@@ -1344,7 +1502,7 @@ public class MainActivity extends Activity {
                                boolean verifyZip, boolean deleteSrc, boolean mkSum,
                                List<Uri> sourceUris, List<Uri> treeUris, List<File> localRoots) {
         if (worker != null && worker.isAlive()) {
-            cancelled = true;
+            forceStopCurrent();
             try { worker.join(1200); } catch (InterruptedException ignored) { }
         }
         cancelled = false;
@@ -1353,7 +1511,7 @@ public class MainActivity extends Activity {
         barTotal.setProgress(0);
         barFile.setProgress(0);
         tvLog.setText("");
-        btnCancel.setVisibility(View.VISIBLE);
+        showTaskButtons();
         tvTaskName.setText(base + "." + fmt);
         tvTaskMeta.setText(items.size() + " 项 · " + CompressEngine.levelName(lv)
                 + (vol > 0 ? " · 分卷 " + Util.size(vol) : "")
@@ -1393,7 +1551,9 @@ public class MainActivity extends Activity {
                     });
                 }
                 public void onLog(String line) { post(() -> appendLog(line)); }
-                public boolean isCancelled() { return cancelled; }
+                public boolean isCancelled() { waitIfPaused(); return cancelled; }
+                public void onProcessStart(Process p) { onWorkerProcess(p, true); }
+                public void onProcessEnd(Process p) { onWorkerProcess(p, false); }
             };
 
             CompressEngine.Result fin = CompressEngine.compress(MainActivity.this, o, items, cb);
@@ -1476,7 +1636,7 @@ public class MainActivity extends Activity {
 
     private void finishCompress(CompressEngine.Result r, String base, String fmt, File outDir,
                                 long ms, String notes) {
-        btnCancel.setVisibility(View.GONE);
+        hideTaskButtons();
         barTotal.setProgress(1f);
         barFile.setProgress(1f);
         resultCard.setVisibility(View.VISIBLE);
@@ -1801,7 +1961,7 @@ public class MainActivity extends Activity {
 
     private void startQueueInternal(List<Uri> uris) {
         if (worker != null && worker.isAlive()) {
-            cancelled = true;
+            forceStopCurrent();
             try { worker.join(1200); } catch (InterruptedException ignored) { }
             if (worker.isAlive()) { toast("还在解压，先等一下"); return; }
         }
@@ -1813,7 +1973,7 @@ public class MainActivity extends Activity {
         barTotal.setProgress(0);
         barFile.setProgress(0);
         tvLog.setText("");
-        btnCancel.setVisibility(View.VISIBLE);
+        showTaskButtons();
 
         final String dirSnap = thisUnzipDir();
         thisUnzipDirText = dirSnap;
@@ -1826,7 +1986,7 @@ public class MainActivity extends Activity {
                 runOne(u, name, dirSnap);
             }
             post(() -> {
-                btnCancel.setVisibility(View.GONE);
+                hideTaskButtons();
                 if (!cancelled) {
                     appendLog("全部完成。");
                     showQueueSummary();
@@ -2227,7 +2387,16 @@ public class MainActivity extends Activity {
         }
 
         @Override public boolean isCancelled() {
+            waitIfPaused();
             return cancelled;
+        }
+
+        @Override public void onProcessStart(Process p) {
+            onWorkerProcess(p, true);
+        }
+
+        @Override public void onProcessEnd(Process p) {
+            onWorkerProcess(p, false);
         }
     }
 

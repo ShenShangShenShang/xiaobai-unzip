@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -327,6 +328,77 @@ _PCT_RE = re.compile(rb"(\d{1,3})%")
 _LINE_RE = re.compile(rb"^\s*(\d{1,3})%(?:\s+[\d+\-]+\s*-?)?\s*(.*)$", re.S)
 
 
+def _set_process_paused(proc, paused: bool):
+    """暂停/继续外部 7z 子进程：Windows 用 NtSuspendProcess，类 Unix 用 SIGSTOP/SIGCONT。"""
+    try:
+        if proc is None or proc.poll() is not None:
+            return
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            ntdll = ctypes.WinDLL("ntdll")
+            fn = getattr(ntdll, "NtSuspendProcess" if paused else "NtResumeProcess")
+            fn.argtypes = [wintypes.HANDLE]
+            fn.restype = ctypes.c_long
+            fn(wintypes.HANDLE(int(proc._handle)))
+        else:
+            os.kill(proc.pid, signal.SIGSTOP if paused else signal.SIGCONT)
+    except Exception:
+        pass
+
+
+class PauseController:
+    """全局暂停开关：所有正在跑的 7z 子进程一起挂起/恢复，Python 拷贝循环也能等这里。"""
+
+    def __init__(self):
+        self._paused = threading.Event()
+        self._lock = threading.Lock()
+        self._procs = set()
+
+    def is_paused(self) -> bool:
+        return self._paused.is_set()
+
+    def pause(self):
+        self._paused.set()
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            _set_process_paused(p, True)
+
+    def resume(self):
+        self._paused.clear()
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            _set_process_paused(p, False)
+
+    def attach(self, proc):
+        with self._lock:
+            self._procs.add(proc)
+        if self._paused.is_set():
+            _set_process_paused(proc, True)
+
+    def detach(self, proc):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def wait_if_paused(self):
+        while self._paused.is_set():
+            time.sleep(0.05)
+
+
+PAUSE = PauseController()
+
+
+def _copy_stream_pause(fin, fout, chunk: int = 1024 * 1024):
+    while True:
+        PAUSE.wait_if_paused()
+        buf = fin.read(chunk)
+        if not buf:
+            break
+        fout.write(buf)
+
+
 def run_7z_stream(exe: str, args: List[str], cb=None, timeout: int = 900):
     """带进度的 7z 调用。
 
@@ -342,6 +414,7 @@ def run_7z_stream(exe: str, args: List[str], cb=None, timeout: int = 900):
         if si is not None:
             kw["startupinfo"] = si
     p = subprocess.Popen(cmd, **kw)
+    PAUSE.attach(p)
     errs: List[bytes] = []
 
     def _drain():
@@ -386,6 +459,7 @@ def run_7z_stream(exe: str, args: List[str], cb=None, timeout: int = 900):
         p.wait()
     finally:
         th.join(timeout=2)
+        PAUSE.detach(p)
 
     err = b"".join(errs).decode("utf-8", "ignore")
     if timed_out:
@@ -432,7 +506,7 @@ def unwrap_shell(path: str, shell: str, outdir: str) -> Optional[str]:
         if shell in ("lz4", "lz4legacy"):
             import lz4.frame
             with lz4.frame.open(path, "rb") as fin, open(out, "wb") as fout:
-                shutil.copyfileobj(fin, fout, 1024 * 1024)
+                _copy_stream_pause(fin, fout)
         elif shell == "zstd":
             import zstandard
             with open(path, "rb") as fi, open(out, "wb") as fo:
@@ -440,15 +514,15 @@ def unwrap_shell(path: str, shell: str, outdir: str) -> Optional[str]:
         elif shell == "gzip":
             import gzip
             with gzip.open(path, "rb") as fin, open(out, "wb") as fout:
-                shutil.copyfileobj(fin, fout, 1024 * 1024)
+                _copy_stream_pause(fin, fout)
         elif shell == "bzip2":
             import bz2
             with bz2.open(path, "rb") as fin, open(out, "wb") as fout:
-                shutil.copyfileobj(fin, fout, 1024 * 1024)
+                _copy_stream_pause(fin, fout)
         elif shell == "xz":
             import lzma
             with lzma.open(path, "rb") as fin, open(out, "wb") as fout:
-                shutil.copyfileobj(fin, fout, 1024 * 1024)
+                _copy_stream_pause(fin, fout)
         else:
             return None
     except Exception:
@@ -690,6 +764,7 @@ class SevenZip:
         try:
             with open(path, "rb") as f:
                 while True:
+                    PAUSE.wait_if_paused()
                     buf = f.read(1024 * 1024)
                     if not buf:
                         break
