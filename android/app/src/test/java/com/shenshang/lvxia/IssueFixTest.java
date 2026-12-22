@@ -32,15 +32,31 @@ public class IssueFixTest {
         assertNull("标准 .001 不是插字分卷", Util.parsePollutedVolume("OP452.7z.001"));
         assertNull("普通 mp4 不是插字分卷", Util.parsePollutedVolume("video.mp4"));
 
+        Util.PollutedVolume pvTail = Util.parsePollutedVolume("CHUNBAI.7z.002保留非汉字部分");
+        assertNotNull("卷号在前、杂字在后的插字分卷也要识别", pvTail);
+        assertEquals("CHUNBAI.7z", pvTail.stem);
+        assertEquals("保留非汉字部分", pvTail.junk);
+        assertEquals(2, pvTail.num);
+        assertNull("标准 .002 不是插字分卷", Util.parsePollutedVolume("CHUNBAI.7z.002"));
+        assertEquals("CHUNBAI.7z", Util.parseAnyVolume("CHUNBAI.7z.001").stem);
+        assertEquals(1, Util.parseAnyVolume("CHUNBAI.7z.001").num);
+
         assertTrue(Util.isVolumePart("OP452.7z.删除汉字部分001"));
+        assertTrue(Util.isVolumePart("CHUNBAI.7z.002保留非汉字部分"));
         assertTrue(Util.isArchiveEntryName("OP452.7z.删除汉字部分001"));
+        assertTrue(Util.isArchiveEntryName("CHUNBAI.7z.001"));
+        assertTrue(Util.isVolumeFirst("CHUNBAI.7z.001"));
         assertFalse("非第一卷不能进批量队列", Util.isArchiveEntryName("OP452.7z.删除汉字部分002"));
+        assertFalse("卷号在前的后续卷也不能进批量队列", Util.isArchiveEntryName("CHUNBAI.7z.002保留非汉字部分"));
         assertTrue(Util.isArchiveEntryName("a.zip"));
         assertTrue(Util.isArchiveEntryName("a.7z.001"));
         assertFalse(Util.isArchiveEntryName("a.7z.002"));
+        assertTrue("单文件 .bz2 要能进批量队列", Util.isArchiveEntryName("readme.txt.bz2"));
+        assertTrue(".tar.bz2 要能进批量队列", Util.isArchiveEntryName("data.tar.bz2"));
         assertFalse("文档/安装包不当压缩包批量解", Util.isArchiveEntryName("a.docx"));
         assertFalse(Util.isArchiveEntryName("a.apk"));
         assertEquals("OP452", Util.stripArchiveExt("OP452.7z.删除汉字部分001"));
+        assertEquals("CHUNBAI", Util.stripArchiveExt("CHUNBAI.7z.002保留非汉字部分"));
     }
 
     @Test
@@ -60,6 +76,27 @@ public class IssueFixTest {
         byte[] got = Files.readAllBytes(merged.toPath());
         assertArrayEquals(all, got);
         Util.deleteQuiet(merged);
+    }
+
+    @Test
+    public void mixedStandardAndPollutedVolumes_mergeInOrder() throws Exception {
+        File dir = Files.createTempDirectory("lvxia-mixedvol").toFile();
+        File cache = new File(dir, "cache");
+        byte[] all = new byte[260000];
+        for (int i = 0; i < all.length; i++) all[i] = (byte) (i * 19 + 3);
+        write(new File(dir, "CHUNBAI.7z.001"), all, 0, 120000);
+        write(new File(dir, "CHUNBAI.7z.002保留非汉字部分"), all, 120000, 200000);
+        write(new File(dir, "CHUNBAI.7z.003删掉杂字"), all, 200000, all.length);
+        File stdFirst = new File(dir, "CHUNBAI.7z.001");
+        File merged = Util.mergePollutedVolumes(stdFirst, cache);
+        assertNotNull(merged);
+        assertTrue("应该把标准 .001 和后续插字卷一起拼回", merged.length() == all.length);
+        assertArrayEquals(all, Files.readAllBytes(merged.toPath()));
+        Util.deleteQuiet(merged);
+
+        File merged2 = Util.mergeVolumes(stdFirst, cache);
+        assertArrayEquals(all, Files.readAllBytes(merged2.toPath()));
+        Util.deleteQuiet(merged2);
     }
 
     @Test
@@ -121,4 +158,4 @@ public class IssueFixTest {
             out.write(src, from, to - from);
         }
     }
-}diff --git a/desktop/test_issues_round.py b/desktop/test_issues_round.py
+}

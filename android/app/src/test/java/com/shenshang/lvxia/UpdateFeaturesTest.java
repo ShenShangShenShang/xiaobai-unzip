@@ -186,6 +186,33 @@ public class UpdateFeaturesTest {
     }
 
     @Test
+    public void prepareQueueUris_mergesStandardAndPollutedMixedVolumes() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        File dir = Files.createTempDirectory("lvxia-qvolmixed").toFile();
+        byte[] all = new byte[150000];
+        for (int i = 0; i < all.length; i++) all[i] = (byte) (i * 7 + 11);
+        File p1 = new File(dir, "CHUNBAI.7z.001");
+        File p2 = new File(dir, "CHUNBAI.7z.002保留非汉字部分");
+        try (FileOutputStream o1 = new FileOutputStream(p1); FileOutputStream o2 = new FileOutputStream(p2)) {
+            o1.write(all, 0, 60000);
+            o2.write(all, 60000, all.length - 60000);
+        }
+        Method m = MainActivity.class.getDeclaredMethod("prepareQueueUris", List.class);
+        m.setAccessible(true);
+        List<Uri> out = (List<Uri>) m.invoke(a,
+                Arrays.asList(Uri.fromFile(p1), Uri.fromFile(p2)));
+        assertEquals("标准 .001 与插字 .002 应合成一个任务", 1, out.size());
+        File merged = new File(out.get(0).getPath());
+        assertEquals("CHUNBAI.7z", merged.getName());
+        assertTrue("混合命名分卷合并字节应完全一致",
+                Arrays.equals(all, Files.readAllBytes(merged.toPath())));
+        Method cleanup = MainActivity.class.getDeclaredMethod("cleanupQueueTemps");
+        cleanup.setAccessible(true);
+        cleanup.invoke(a);
+        assertFalse("任务收尾应清掉临时合并文件", merged.exists());
+    }
+
+    @Test
     public void archiveEngine_keepsAllRegularPasswordsBeyond80() {
         List<String> all = new ArrayList<>();
         for (int i = 0; i < 90; i++) all.add("MyRegularPwd_" + i);

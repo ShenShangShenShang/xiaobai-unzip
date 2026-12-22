@@ -775,6 +775,18 @@ def detect_shell(path: str) -> Optional[str]:
     return None
 
 
+def is_archive_like(path: str) -> bool:
+    """文件头是不是能识别的压缩格式（含 bz2/gz/xz/lz4/zstd/cab 等外壳）。"""
+    head = read_head(path)
+    for sig, _fmt in MAGIC_SIGS:
+        if head.startswith(sig):
+            return True
+    for sig, _name in SHELL_SIGS:
+        if head.startswith(sig):
+            return True
+    return False
+
+
 def unwrap_shell(path: str, shell: str, outdir: str) -> Optional[str]:
     """把外壳解掉，返回解出来的文件路径；解不开返回 None"""
     out = os.path.join(outdir, os.path.basename(path))
@@ -1531,6 +1543,7 @@ class SevenZip:
 
         # 1. 递归剥壳：一直剥到出现 zip/7z/rar 为止（最多 5 层）
         shell_chain = []
+        shell_keys = []
         inner = archive
         for _ in range(5):
             PAUSE.check_cancelled()
@@ -1538,20 +1551,26 @@ class SevenZip:
                 break  # 已经是目标格式，或视频后面藏着 ZIP，直接交给后面的内嵌提取
             # 1a. Python 库可解的外壳：lz4 / zstd / gzip / bzip2 / xz
             shell = detect_shell(inner)
+            if shell == "cab":
+                break  # CAB 本身就能让 7z 直接列目录/解压，别把它当单文件壳拆掉
             if shell:
                 tmpdir = _mk_temp("p7shell_", dest)
                 nxt = unwrap_shell(inner, shell, tmpdir)
                 if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                     shell_chain.append(SHELL_NAMES.get(shell, shell))
+                    shell_keys.append(shell)
                     inner = nxt
                     continue
                 # 解不动就往下走 7z 兜底
             # 1b. 7z 原生能解的单流容器：cab / tar / lzma / z
             ext = os.path.splitext(inner)[1].lower()
+            if ext == ".tar":
+                break  # tar 自身就有完整目录，交给 7z 列目录/解压，不拆里面的单文件
             tmpdir = _mk_temp("p7wrap_", dest)
             nxt = self.unwrap_with_7z(inner, tmpdir)
             if nxt and os.path.abspath(nxt) != os.path.abspath(inner):
                 shell_chain.append(ext or "未知容器")
+                shell_keys.append(ext.lstrip(".") or "7zwrap")
                 inner = nxt
                 continue
             break
@@ -1559,6 +1578,8 @@ class SevenZip:
         if shell_chain and inner != archive:
             result["shell"] = shell_chain[-1]
             inner_fmt = sniff_format(inner)
+            if not inner_fmt and inner.lower().endswith(".tar"):
+                inner_fmt = "tar"
             code1, pwd1, entries1, msg1 = self.open_archive(inner, passwords)
             if code1 == OK:
                 names = " + ".join(shell_chain)
@@ -1575,7 +1596,30 @@ class SevenZip:
                                        "解压时会拿密码本里的密码继续挨个试，都不行再让你输入。"))
                 return result
             if not inner_fmt:
-                # 剥出来的是普通文件，不是压缩包
+                # 剥出来的是普通文件，不是 zip/7z/rar：单文件压缩（如 xxx.bz2）也要能解
+                try:
+                    inner_size = os.path.getsize(inner)
+                except OSError:
+                    inner_size = 0
+                if inner_size > 0:
+                    inner_name = os.path.basename(inner) or "解压文件"
+                    entries1 = [Entry(inner_name, False, inner_size)]
+                    # bz2/gz/xz 7z 可以直接解原文件；其它外壳把已剥出的单文件打成一个
+                    # 临时 stored zip，让后续浏览、解压、校验走统一流程。
+                    if len(shell_keys) == 1 and shell_keys[0] in ("bzip2", "gzip", "xz"):
+                        used_path = archive
+                    else:
+                        tmpdir = _mk_temp("p7shell_", dest)
+                        used_path = os.path.join(tmpdir, inner_name + ".zip")
+                        with zipfile.ZipFile(used_path, "w", zipfile.ZIP_STORED) as zf:
+                            zf.write(inner, arcname=inner_name)
+                    names = " + ".join(shell_chain)
+                    result.update(code=OK, mode="unwrapped",
+                                  real_format=shell_keys[-1] if shell_keys else None,
+                                  matched_password=None, entries=entries1,
+                                  archive_used=used_path, encrypted=False,
+                                  message=f"已剥开 {names} 外壳，里面是单个文件 {inner_name}")
+                    return result
                 names = " + ".join(shell_chain)
                 result["message"] = (
                     f"这是 {names} 文件，壳已经剥开了。\n"
@@ -1742,11 +1786,16 @@ class SevenZip:
 # ---------------------------------------------------------------- 递归解到底
 
 _VOL_PART_RE = re.compile(r"^(?P<stem>.+)\.part(?P<num>\d+)\.rar$", re.I)
+_VOL_NUM_FULL_RE = re.compile(r"^(?P<stem>.+\.(?:7z|zip|rar))\.(?P<num>\d{3})$", re.I)
 _VOL_NUM_RE = re.compile(r"^(?P<stem>.+)\.(?:7z|zip|rar)\.(?P<num>\d{3})$", re.I)
 _OLD_VOL_RE = re.compile(r"^(?P<stem>.+)\.(?:z|r)(?P<num>\d{2})$", re.I)
-# 下载站/网盘有时会在分卷号前插一段汉字：OP452.7z.删除汉字部分001
-_POLLUTED_VOL_RE = re.compile(
-    r"^(?P<stem>.+\.(?:7z|zip|rar))\.(?P<junk>.*\D)(?P<num>\d{3})$", re.I)
+# 下载站/网盘有时会在分卷名里插一段汉字：
+#   OP452.7z.删除汉字部分001        （杂字在前、卷号在后）
+#   CHUNBAI.7z.002保留非汉字部分    （卷号在前、杂字在后）
+_POLLUTED_VOL_RES = (
+    re.compile(r"^(?P<stem>.+\.(?:7z|zip|rar))\.(?P<junk>.*\D)(?P<num>\d{3})$", re.I),
+    re.compile(r"^(?P<stem>.+\.(?:7z|zip|rar))\.(?P<num>\d{3})(?P<junk>.*\D.*)$", re.I),
+)
 
 ARCHIVE_SUFFIXES = (".7z", ".zip", ".rar", ".lz4", ".zst", ".zstd", ".gz", ".bz2",
                     ".xz", ".lzma", ".tar", ".cab", ".tgz", ".tbz2",
@@ -1754,33 +1803,46 @@ ARCHIVE_SUFFIXES = (".7z", ".zip", ".rar", ".lz4", ".zst", ".zstd", ".gz", ".bz2
 
 
 def parse_polluted_volume(name: str):
-    """识别 OP452.7z.删除汉字部分001 这类插字分卷。
+    """识别插字分卷（杂字在前或在后）。
     返回 (标准文件名前缀, 插入的杂字, 卷号)；不是这类名字返回 None。"""
-    m = _POLLUTED_VOL_RE.match(name or "")
-    if not m:
-        return None
-    return m.group("stem"), m.group("junk"), int(m.group("num"))
+    for pat in _POLLUTED_VOL_RES:
+        m = pat.match(name or "")
+        if m:
+            return m.group("stem"), m.group("junk"), int(m.group("num"))
+    return None
+
+
+def _parse_any_volume(name: str):
+    """标准分卷名或插字分卷名 → (带归档后缀的标准前缀, 杂字, 卷号)；都不是返回 None。"""
+    m = _VOL_NUM_FULL_RE.match(name or "")
+    if m:
+        return m.group("stem"), "", int(m.group("num"))
+    return parse_polluted_volume(name)
 
 
 def normalize_polluted_volume(path: str) -> Optional[str]:
-    """发现插字分卷时，把同组文件自动改名成标准 xxx.7z.001 / .002 …。
-    任一步失败会尽量回滚；返回标准第一卷路径，不是插字分卷/整理失败返回 None。"""
+    """发现插字分卷时，把同组分卷自动改名成标准 xxx.7z.001 / .002 …。
+    传入任意一卷（包括已经标准的第 1 卷）都会检查同目录里的插字兄弟卷。
+    任一步失败会尽量回滚；没有插字分卷/整理失败返回 None。"""
     ap = os.path.abspath(path)
     d, name = os.path.split(ap)
-    info = parse_polluted_volume(name)
+    info = _parse_any_volume(name)
     if not info:
         return None
-    stem, junk, _num = info
+    stem, _junk, _num = info
     try:
         names = os.listdir(d)
     except OSError:
         return None
     parts = {}
+    has_polluted = False
     for f in names:
-        inf = parse_polluted_volume(f)
-        if inf and inf[0] == stem and inf[1] == junk and 1 <= inf[2] <= 999:
+        inf = _parse_any_volume(f)
+        if inf and inf[0] == stem and 1 <= inf[2] <= 999:
             parts[inf[2]] = os.path.join(d, f)
-    if 1 not in parts:
+            if inf[1]:
+                has_polluted = True
+    if not has_polluted or 1 not in parts:
         return None
     # 标准名字不能撞上已有文件；撞了就在同目录换一个不冲突的前缀
     def targets_for(st: str):
@@ -1824,16 +1886,10 @@ def dedupe_volume_inputs(paths: List[str]) -> List[str]:
     for p in paths:
         ap = os.path.abspath(p)
         name = os.path.basename(ap)
-        info = parse_polluted_volume(name)
-        if info:
-            key = (os.path.dirname(ap), info[0], info[1])
-            if key in seen:
-                continue
-            seen.add(key)
-            norm = normalize_polluted_volume(ap)
-            if norm:
-                out.append(norm)
-            continue
+        norm = normalize_polluted_volume(ap)
+        if norm:
+            ap = norm
+            name = os.path.basename(ap)
         vol = split_volume(name)
         if vol:
             key = (os.path.dirname(ap), vol[0])
@@ -1861,6 +1917,11 @@ def split_volume(name: str):
     m = _OLD_VOL_RE.match(name)
     if m:
         return m.group("stem"), None, False
+    info = parse_polluted_volume(name)
+    if info:
+        num = info[2]
+        base = re.sub(r"\.(?:7z|zip|rar)$", "", info[0], flags=re.I)
+        return base, num, num == 1
     return None
 
 
@@ -2065,13 +2126,21 @@ def find_archives_in(dirpath: str, skip: Optional[set] = None,
                 continue
             p = norm
             f = os.path.basename(p)
-            if sniff_format(p):
+            if is_archive_like(p):
                 found.append(p)
             continue
         vol = split_volume(f)
-        if vol and not vol[2]:
-            continue  # 非第一卷，跟着第一卷走
-        if sniff_format(p):
+        if vol:
+            if not vol[2]:
+                continue  # 非第一卷，跟着第一卷走
+            norm = normalize_polluted_volume(p)
+            if norm:
+                p = norm
+                f = os.path.basename(p)
+            if is_archive_like(p):
+                found.append(p)
+            continue
+        if is_archive_like(p):
             found.append(p)
             continue
         # 视频后面藏 ZIP：按文件尾的 ZIP 目录判断，真正解压时再切前缀
@@ -2106,18 +2175,21 @@ def collect_archives_in_dir(root: str, max_files: int = 5000):
                 if pinfo[2] != 1:
                     continue
                 norm = normalize_polluted_volume(p)
-                if norm and sniff_format(norm):
+                if norm and is_archive_like(norm):
                     found.append(norm)
                 continue
             vol = split_volume(f)
             if vol:
                 if not vol[2]:
                     continue
+                norm = normalize_polluted_volume(p)
+                if norm:
+                    p = norm
                 fv = first_volume(p)
-                if fv and fv not in found:
+                if fv and is_archive_like(fv) and fv not in found:
                     found.append(fv)
                 continue
-            if sniff_format(p):
+            if is_archive_like(p):
                 found.append(p)
                 continue
             if low.endswith(VIDEO_EXTS) and embedded_zip_info(p):

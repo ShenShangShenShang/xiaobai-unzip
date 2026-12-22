@@ -517,20 +517,23 @@ public final class ArchiveEngine {
         File merged = null;
         File carved = null;
         try {
-            // 插字分卷（OP452.7z.删除汉字部分001）：同组卷按顺序拼回整包
-            Util.PollutedVolume pv = Util.parsePollutedVolume(first.getName());
-            if (pv == null && displayName != null) pv = Util.parsePollutedVolume(displayName);
+            // 分卷（标准 .001/.002 与两种插字命名混用也可以）：同组卷按顺序拼回整包
+            Util.PollutedVolume pv = Util.parseAnyVolume(first.getName());
+            if (pv == null && displayName != null) pv = Util.parseAnyVolume(displayName);
             if (pv != null) {
                 File srcVol = first;
-                boolean byRealName = Util.parsePollutedVolume(first.getName()) != null;
+                boolean byRealName = Util.parseAnyVolume(first.getName()) != null;
                 if (byRealName) {
                     File mergedPv = Util.mergePollutedVolumes(first, ctx.getCacheDir());
                     if (mergedPv != null && !mergedPv.equals(first)) merged = mergedPv;
                 } else {
                     // 通过 content:// 拿到的 /proc/.../fd/N 路径：拿不到同目录兄弟卷，
                     // 先按正常卷名复制一份到 cache 尝试（单卷包可直接解开）
-                    File tmp = new File(ctx.getCacheDir(), ".polluted_" + System.currentTimeMillis()
-                            + "_" + pv.stem + "." + String.format(Locale.US, "%03d", pv.num));
+                    String ext = "";
+                    int dot = pv.stem.lastIndexOf('.');
+                    if (dot >= 0) ext = pv.stem.substring(dot);
+                    File tmp = new File(ctx.getCacheDir(), ".vol_" + System.currentTimeMillis()
+                            + "_" + pv.num + ext);
                     try (InputStream in = new FileInputStream(first);
                          OutputStream out = new FileOutputStream(tmp)) {
                         byte[] buf = new byte[1 << 16];
@@ -543,7 +546,7 @@ public final class ArchiveEngine {
                     }
                 }
                 if (merged != null && !merged.equals(first)) {
-                    if (cb != null) cb.onLog((byRealName ? "插字分卷自动整理合并：" : "插字分卷按标准卷名读取：")
+                    if (cb != null) cb.onLog((byRealName ? "分卷自动整理合并：" : "分卷按标准名读取：")
                             + displayName + " … → " + Util.size(merged.length()));
                     String dn = displayName == null ? pv.stem : displayName;
                     dn = Util.stripArchiveExt(dn);
@@ -759,6 +762,7 @@ public final class ArchiveEngine {
         res.matchedPassword = pwdHit[0];
 
         File cur = root;
+        java.util.Set<String> handledVolumeEntries = new java.util.HashSet<>();
         for (int depth = 2; depth <= maxDepth; depth++) {
             if (cb != null && cb.isCancelled()) {
                 res.code = ERR_CANCELLED;
@@ -770,7 +774,8 @@ public final class ArchiveEngine {
             java.util.Iterator<File> it = nested.iterator();
             while (it.hasNext()) {
                 File nf = it.next();
-                if (!sevenZipCanHandle(nf.getName()) && !hasEmbeddedZip(nf)) it.remove();
+                if (!sevenZipCanHandle(nf.getName()) && !hasEmbeddedZip(nf)
+                        && !Util.isVolumeFirst(nf.getName())) it.remove();
             }
             if (nested.isEmpty()) break;
 
@@ -781,6 +786,9 @@ public final class ArchiveEngine {
                     res.message = "已取消";
                     cleanupCancelledOutputs(root, before, rootExisted);
                     return res;
+                }
+                if (Util.isVolumeFirst(nest.getName())) {
+                    if (!handledVolumeEntries.add(nest.getAbsolutePath())) continue;
                 }
                 if (cb != null) cb.onLayer(depth, nest.getName());
                 File nestOut = new File(nest.getParentFile(), Util.stripArchiveExt(nest.getName()));
@@ -875,7 +883,7 @@ public final class ArchiveEngine {
             if (!namedArchive) {
                 if (!Util.isVideoName(n) || !hasEmbeddedZip(f)) continue;
             }
-            if (Util.isVolumePart(n)) continue;
+            if (Util.isVolumePart(n) && !Util.isVolumeFirst(n)) continue;
             boolean skip = false;
             for (String bad : NOT_RECURSIVE) if (n.endsWith(bad)) { skip = true; break; }
             if (skip) continue;

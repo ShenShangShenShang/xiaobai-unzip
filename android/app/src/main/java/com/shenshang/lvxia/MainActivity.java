@@ -1943,7 +1943,7 @@ public class MainActivity extends Activity {
                     walkTreeForArchives(treeUri, id, arc, out, depth + 1, scanned);
                 } else {
                     scanned[0]++;
-                    if (Util.isArchiveEntryName(name) || Util.parsePollutedVolume(name) != null) {
+                    if (Util.isArchiveEntryName(name) || Util.parseAnyVolume(name) != null) {
                         out.put(arc, DocumentsContract.buildDocumentUriUsingTree(treeUri, id));
                     }
                 }
@@ -2121,43 +2121,56 @@ public class MainActivity extends Activity {
         queueTempDirs.clear();
     }
 
+    /** 同一目录的 SAF/文件路径分组键，用于把同组分卷归到一起。 */
+    private String uriDirKey(Uri u) {
+        try {
+            if (!"file".equals(u.getScheme())) {
+                String docId = DocumentsContract.getDocumentId(u);
+                int slash = docId.lastIndexOf('/');
+                if (slash >= 0) return docId.substring(0, slash);
+            } else {
+                File f = new File(u.getPath());
+                return f.getParent() == null ? "" : f.getParent();
+            }
+        } catch (Throwable ignored) { }
+        return "";
+    }
+
     /**
-     * 从 SAF 多选/文件夹导入进来的插字分卷（content:// 路径拿不到同目录兄弟卷）：
-     * 先把同一组卷按顺序拼到 cache 里，再作为一个完整压缩包入队。
+     * 从 SAF 多选/文件夹导入进来的分卷（content:// 路径拿不到同目录兄弟卷）：
+     * 不管标准 .001/.002 还是两种插字命名，都按同一组卷号排序拼到 cache 里，
+     * 再作为一个完整压缩包入队。
      */
     private List<Uri> prepareQueueUris(List<Uri> uris) {
         Map<String, List<QueueVol>> groups = new LinkedHashMap<>();
         Map<String, String> stems = new LinkedHashMap<>();
+        java.util.Set<String> pollutedKeys = new java.util.HashSet<>();
         for (Uri u : uris) {
             String name = displayName(u);
-            Util.PollutedVolume pv = Util.parsePollutedVolume(name);
+            Util.PollutedVolume pv = Util.parseAnyVolume(name);
             if (pv == null) continue;
-            String dirKey = "";
-            try {
-                if (!"file".equals(u.getScheme())) {
-                    String docId = DocumentsContract.getDocumentId(u);
-                    int slash = docId.lastIndexOf('/');
-                    if (slash >= 0) dirKey = docId.substring(0, slash);
-                } else {
-                    File f = new File(u.getPath());
-                    dirKey = f.getParent() == null ? "" : f.getParent();
-                }
-            } catch (Throwable ignored) { }
-            String key = dirKey + "\u0000" + pv.stem + "\u0000" + pv.junk;
+            String key = uriDirKey(u) + "\u0000" + pv.stem;
             groups.computeIfAbsent(key, k -> new ArrayList<>()).add(new QueueVol(pv.num, u));
             stems.putIfAbsent(key, pv.stem);
+            if (Util.parsePollutedVolume(name) != null) pollutedKeys.add(key);
         }
         if (groups.isEmpty()) return new ArrayList<>(uris);
 
         Map<String, Uri> merged = new LinkedHashMap<>();
         for (Map.Entry<String, List<QueueVol>> e : groups.entrySet()) {
+            String key = e.getKey();
             List<QueueVol> parts = e.getValue();
             Collections.sort(parts, (a, b) -> Integer.compare(a.num, b.num));
+            boolean needMerge = parts.size() > 1 || pollutedKeys.contains(key);
+            if (!needMerge) continue;
+            boolean hasFirst = false;
+            for (QueueVol v : parts) if (v.num == 1) { hasFirst = true; break; }
+            if (!hasFirst) continue;
             try {
                 File dir = new File(getCacheDir(), "qmerge_" + System.currentTimeMillis()
                         + "_" + Math.abs(e.getKey().hashCode()));
                 if (!dir.mkdirs() && !dir.isDirectory()) continue;
-                String stem = stems.get(e.getKey());
+                String stem = stems.get(key);
                 File dst = new File(dir, stem == null ? "merged.7z" : stem);
                 try (OutputStream out = new FileOutputStream(dst)) {
                     byte[] buf = new byte[1 << 16];
@@ -2179,7 +2192,7 @@ public class MainActivity extends Activity {
                 }
                 if (dst.length() > 0) {
                     queueTempDirs.add(dir);
-                    merged.put(e.getKey(), Uri.fromFile(dst));
+                    merged.put(key, Uri.fromFile(dst));
                 } else {
                     Util.deleteQuiet(dir);
                 }
@@ -2190,25 +2203,23 @@ public class MainActivity extends Activity {
         java.util.Set<String> added = new java.util.HashSet<>();
         for (Uri u : uris) {
             String name = displayName(u);
-            Util.PollutedVolume pv = Util.parsePollutedVolume(name);
+            Util.PollutedVolume pv = Util.parseAnyVolume(name);
             if (pv == null) {
                 out.add(u);
                 continue;
             }
-            String dirKey = "";
-            try {
-                if (!"file".equals(u.getScheme())) {
-                    String docId = DocumentsContract.getDocumentId(u);
-                    int slash = docId.lastIndexOf('/');
-                    if (slash >= 0) dirKey = docId.substring(0, slash);
-                } else {
-                    File f = new File(u.getPath());
-                    dirKey = f.getParent() == null ? "" : f.getParent();
-                }
-            } catch (Throwable ignored) { }
-            String key = dirKey + "\u0000" + pv.stem + "\u0000" + pv.junk;
+            String key = uriDirKey(u) + "\u0000" + pv.stem;
+            List<QueueVol> g = groups.get(key);
+            boolean needMerge = g != null && (g.size() > 1 || pollutedKeys.contains(key));
+            if (!needMerge) {
+                out.add(u);
+                continue;
+            }
             if (!added.add(key)) continue;
             Uri m = merged.get(key);
+            if (m == null && g != null) {
+                for (QueueVol v : g) if (v.num == 1) { m = v.uri; break; }
+            }
             out.add(m != null ? m : u);
         }
         return out;

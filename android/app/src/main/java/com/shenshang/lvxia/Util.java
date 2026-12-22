@@ -121,16 +121,47 @@ public final class Util {
     private static final Pattern POLLUTED_VOL = Pattern.compile(
             "^(.+\\.(?:7z|zip|rar))\\.(.*\\D)(\\d{3})$",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    /** 另一种插字：卷号在前、杂字在后，例如 CHUNBAI.7z.002保留非汉字部分 */
+    private static final Pattern POLLUTED_VOL_TAIL = Pattern.compile(
+            "^(.+\\.(?:7z|zip|rar))\\.(\\d{3})(.*\\D.*)$",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    /** 标准分卷：CHUNBAI.7z.001 */
+    private static final Pattern STANDARD_VOL = Pattern.compile(
+            "^(.+\\.(?:7z|zip|rar))\\.(\\d{3})$",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     public static PollutedVolume parsePollutedVolume(String name) {
         if (name == null) return null;
-        java.util.regex.Matcher m = POLLUTED_VOL.matcher(name);
-        if (!m.matches()) return null;
         try {
-            return new PollutedVolume(m.group(1), m.group(2), Integer.parseInt(m.group(3)));
-        } catch (Exception e) {
-            return null;
+            java.util.regex.Matcher m = POLLUTED_VOL.matcher(name);
+            if (m.matches()) {
+                return new PollutedVolume(m.group(1), m.group(2), Integer.parseInt(m.group(3)));
+            }
+            m = POLLUTED_VOL_TAIL.matcher(name);
+            if (m.matches()) {
+                return new PollutedVolume(m.group(1), m.group(3), Integer.parseInt(m.group(2)));
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    /** 标准分卷和两种插字分卷统一解析；标准 .001 返回 junk=""。 */
+    public static PollutedVolume parseAnyVolume(String name) {
+        if (name == null) return null;
+        java.util.regex.Matcher m = STANDARD_VOL.matcher(name);
+        if (m.matches()) {
+            try {
+                return new PollutedVolume(m.group(1), "", Integer.parseInt(m.group(2)));
+            } catch (Exception ignored) { }
         }
+        return parsePollutedVolume(name);
+    }
+
+    /** 是不是某一组编号分卷的入口（标准 .001 / 插字第 1 卷 / 通用 .001） */
+    public static boolean isVolumeFirst(String name) {
+        if (isSplitFirst(name)) return true;
+        PollutedVolume pv = parseAnyVolume(name);
+        return pv != null && pv.num == 1;
     }
 
     public static boolean isVideoName(String name) {
@@ -173,23 +204,27 @@ public final class Util {
         return true;
     }
 
-    /** 把插字分卷（同目录同 stem、同插入文字）按卷号拼回一个临时整包（放 cache 里） */
+    /** 把同目录同组的分卷（标准 .001/.002 和两种插字卷）按卷号拼回一个临时整包（放 cache 里） */
     public static File mergePollutedVolumes(File any, File cacheDir) throws IOException {
-        PollutedVolume target = parsePollutedVolume(any.getName());
+        PollutedVolume target = parseAnyVolume(any.getName());
         if (target == null) return any;
         File dir = any.getParentFile();
         File[] all = dir == null ? null : dir.listFiles();
         java.util.TreeMap<Integer, File> parts = new java.util.TreeMap<>();
+        boolean hasPolluted = false;
         if (all != null) {
             for (File f : all) {
                 if (!f.isFile()) continue;
-                PollutedVolume pv = parsePollutedVolume(f.getName());
-                if (pv != null && pv.stem.equals(target.stem) && pv.junk.equals(target.junk)) {
-                    parts.put(pv.num, f);
+                PollutedVolume pv = parseAnyVolume(f.getName());
+                if (pv != null && pv.stem.equals(target.stem)) {
+                    if (!parts.containsKey(pv.num)) parts.put(pv.num, f);
+                    if (parsePollutedVolume(f.getName()) != null) hasPolluted = true;
                 }
             }
         }
         if (!parts.containsKey(1)) return any;
+        // 单个标准 .001 不需要复制；单个插字第 1 卷仍复制成标准名，方便后续引擎读取
+        if (parts.size() <= 1 && !hasPolluted) return any;
         if (cacheDir == null) cacheDir = dir != null ? dir : new File(System.getProperty("java.io.tmpdir"));
         //noinspection ResultOfMethodCallIgnored
         cacheDir.mkdirs();
@@ -208,6 +243,9 @@ public final class Util {
 
     /** 把 xxx.001 / .002 / … 按顺序拼回一个整包，返回临时文件（放在 cache 里） */
     public static File mergeVolumes(File first, File cacheDir) throws IOException {
+        if (parseAnyVolume(first.getName()) != null) {
+            return mergePollutedVolumes(first, cacheDir);
+        }
         String path = first.getAbsolutePath();
         String base = path.substring(0, path.length() - 3);   // 去掉 001
         List<File> parts = new ArrayList<>();

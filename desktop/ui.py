@@ -1617,7 +1617,8 @@ class App:
                 out = default_out_dir(p, res["entries"], base_dir=base_dir or None)
                 got = self._run_deep_extract(out, None, res["archive_used"],
                                              res["matched_password"] or "", show_done=False,
-                                             base=i * seg, span=seg)
+                                             base=i * seg, span=seg,
+                                             first_entries=res.get("entries"))
                 if PAUSE.is_cancelled():
                     raise TaskCancelled()
                 if got:
@@ -1997,12 +1998,14 @@ class App:
         self.log(f"开始解压 {len(items) if items else '全部'} 项 → {out}")
         self.busy(True)
         self._reset_progress()
-        threading.Thread(target=self._extract_worker, args=(out, items, self.archive_used, self.password),
+        threading.Thread(target=self._extract_worker,
+                         args=(out, items, self.archive_used, self.password,
+                               list(self.entries) if self.entries else None),
                          daemon=True).start()
 
     MAX_DEPTH = 5
 
-    def _extract_worker(self, out, items, archive_used, password):
+    def _extract_worker(self, out, items, archive_used, password, first_entries=None):
         """解压线程入口：一路递归解到底。收工时把这次任务产生的中间文件清干净。"""
         mark = temp_mark()
         cancelled = False
@@ -2017,7 +2020,9 @@ class App:
                     archive_used = res["archive_used"]
                     self.archive_used = archive_used
                     self.password = res["matched_password"] or self.password
-            self._run_deep_extract(out, items, archive_used, password)
+                    first_entries = res.get("entries") or first_entries
+            self._run_deep_extract(out, items, archive_used, password,
+                                   first_entries=first_entries)
         except TaskCancelled:
             cancelled = True
         except Exception:
@@ -2038,7 +2043,7 @@ class App:
             self._finish_cancelled("解压")
 
     def _run_deep_extract(self, out, items, archive_used, password, show_done=True,
-                          base=0.0, span=100.0):
+                          base=0.0, span=100.0, first_entries=None):
         """逐层解开：每解完一层就扫产物，还有压缩包就继续解，中间包解完就删。
         可取消。
         最多 5 层，防止无限套娃。返回 True 表示这一包成功。"""
@@ -2115,7 +2120,9 @@ class App:
                         self.log(f"   ↳ 已清掉中间包 {os.path.basename(arc)}（连同分卷共 {n} 个文件）")
                 # 只嗅探这一层真正产出的文件：条目清单直接映射成路径，
                 # 不再对输出目录做整目录快照（输出目录可能是几十万个文件的老库）
-                outs, nf, nb = self._layer_outputs(arc, dst)
+                outs, nf, nb = self._layer_outputs(
+                    arc, dst,
+                    entries=first_entries if layer == 1 and len(cur) == 1 and i_arc == 0 else None)
                 n_files += nf
                 total_bytes += nb
                 found = find_archives_in(dst, skip=processed, only_files=outs)
@@ -2217,18 +2224,21 @@ class App:
             return False, None
         return True, None
 
-    def _layer_outputs(self, arc, dst):
+    def _layer_outputs(self, arc, dst, entries=None):
         """本层压缩包的条目清单 → dst 下的绝对路径集合（顺带给出条目数与解压后字节数）。
         嵌套包只可能出自这些条目，所以不需要再对输出目录做整目录扫描。
         拿不到清单（包头加密、包损坏）时返回 None，交给 find_archives_in 自己扫。"""
-        try:
-            c, ents, _ = self.sz.list_entries(arc, self.password or "")
-            if c != OK and is_embedded_archive(arc):
-                emb = carve_embedded_zip(arc, dst)
-                if emb:
-                    c, ents, _ = self.sz.list_entries(emb[0], self.password or "")
-        except Exception:
-            return None, 0, 0
+        if entries is not None:
+            c, ents = OK, list(entries)
+        else:
+            try:
+                c, ents, _ = self.sz.list_entries(arc, self.password or "")
+                if c != OK and is_embedded_archive(arc):
+                    emb = carve_embedded_zip(arc, dst)
+                    if emb:
+                        c, ents, _ = self.sz.list_entries(emb[0], self.password or "")
+            except Exception:
+                return None, 0, 0
         if c != OK or not ents:
             return None, 0, 0
         files = set()
@@ -3137,7 +3147,7 @@ endlocal
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v2.10.6（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 内嵌压缩包 / 文件夹批量）"),
+            ("版本", "v2.10.7（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 内嵌压缩包 / 文件夹批量 / 混合分卷 / 单文件压缩包）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),
