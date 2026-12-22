@@ -1,0 +1,36 @@
+name: sync-v2105
+
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-v2105.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and apply patch
+        run: |
+          set -e
+          curl -fSL --max-time 40 --retry 3 --retry-delay 2 -o /tmp/sync.patch "https://paste.rs/2rq1u"
+          echo "df623208560f0c96b88d3fcc8c6ebfe0d407ee39a40ad176c5872acd82576098  /tmp/sync.patch" | sha256sum -c -
+          git apply --verbose /tmp/sync.patch
+          sed -i 's/versionCode 26/versionCode 27/; s/versionName "2.10.4"/versionName "2.10.5"/' android/app/build.gradle
+          grep -n 'versionCode\|versionName' android/app/build.gradle
+          test "$(git diff --name-only | wc -l)" = "7"
+          git diff --stat
+      - name: Commit and push
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -f .github/workflows/sync-v2105.yml
+          git add -A
+          git commit -m "feat: desktop cancel with confirm and cleanup; Android cancel confirm (v2.10.5)"
+          git push origin HEAD:main
