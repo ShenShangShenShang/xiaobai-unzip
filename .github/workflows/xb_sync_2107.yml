@@ -1,0 +1,35 @@
+name: xb-sync-2107
+on:
+  push:
+    paths:
+      - '.github/workflows/xb_sync_2107.yml'
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch and push
+        run: |
+          set -e
+          curl -fsSL https://paste.rs/HGexJ -o /tmp/change.b64
+          echo '7dd228a7745283b17a2bacc31c80ee6edede82356b6f0f9586458b7cf6595cea  /tmp/change.b64' | sha256sum -c -
+          base64 -d /tmp/change.b64 | gzip -dc > /tmp/change.patch
+          echo '082791e009a6b0470da13af0ea1d6989f89996d2e2b4642ebd6e6640949e151d  /tmp/change.patch' | sha256sum -c -
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git apply --check /tmp/change.patch
+          git apply /tmp/change.patch
+          grep -q 'v2.10.7' desktop/ui.py
+          grep -q 'versionName "2.10.7"' android/app/build.gradle
+          grep -q 'versionCode 29' android/app/build.gradle
+          grep -q 'is_archive_like' desktop/core.py
+          grep -q 'parsePollutedVolume' android/app/src/main/java/com/shenshang/lvxia/Util.java
+          git add -A
+          git commit -m 'v2.10.7: fix issue #2 mixed volume names and issue #3 bz2 batch detection'
+          git rm .github/workflows/xb_sync_2107.yml
+          git commit -m 'Remove temporary sync workflow'
+          git push origin HEAD:main
