@@ -24,7 +24,7 @@ from typing import Optional, List, Dict
 
 # 剥壳时解出来的中间文件可能有几个 GB，都记在这里，退出/启动时统一清掉
 _TEMP_DIRS: List[str] = []
-_TEMP_PREFIXES = ("p7shell_", "p7wrap_", "p7sniff_")
+_TEMP_PREFIXES = ("p7shell_", "p7wrap_", "p7sniff_", "p7emb_", "p7vol_")
 _TEMP_SUBDIR = ".xbyj_tmp"
 
 
@@ -599,6 +599,173 @@ def sniff_format(path: str) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------- 视频等数据后面藏压缩包
+
+VIDEO_EXTS = (
+    ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m4v",
+    ".mpg", ".mpeg", ".rmvb", ".rm", ".3gp", ".m2ts", ".vob", ".ogv",
+)
+
+
+def _zip_eocd_info(path: str) -> Optional[tuple]:
+    """找一个「前面拼了别的东西」的 ZIP 的准确范围 (prefix, end)。
+    ZIP 的结束记录在文件尾部；普通 ZIP 的 prefix 会是 0。
+    找不到、损坏或 ZIP64 特例都返回 None，绝不猜。"""
+    try:
+        size = os.path.getsize(path)
+        if size < 22:
+            return None
+        # EOCD 最长 22 + 65535，再留 1MB 容忍尾部追加的杂数据
+        tail_len = min(size, 22 + 65535 + 1024 * 1024)
+        with open(path, "rb") as f:
+            f.seek(size - tail_len)
+            tail = f.read(tail_len)
+        pos = tail.rfind(b"PK\x05\x06")
+        with open(path, "rb") as f:
+            while pos != -1:
+                if pos + 22 <= len(tail):
+                    try:
+                        fields = struct.unpack("<4s4H2LH", tail[pos:pos + 22])
+                    except struct.error:
+                        fields = None
+                    if fields:
+                        _sig, _disk, _cd_disk, _n_disk, n_total, cd_size, cd_offset, comment_len = fields
+                        if (cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF
+                                or n_total == 0xFFFF):
+                            pos = tail.rfind(b"PK\x05\x06", 0, pos)
+                            continue
+                        eocd_abs = size - tail_len + pos
+                        end_abs = eocd_abs + 22 + comment_len
+                        if end_abs <= size:
+                            prefix = eocd_abs - cd_size - cd_offset
+                            if 0 < prefix < eocd_abs and prefix + cd_size <= eocd_abs:
+                                cd_abs = prefix + cd_offset
+                                try:
+                                    f.seek(cd_abs)
+                                    cd_sig = f.read(4) if n_total else b"PK\x01\x02"
+                                    f.seek(prefix)
+                                    local_sig = f.read(4)
+                                except OSError:
+                                    cd_sig = local_sig = b""
+                                if (cd_sig == b"PK\x01\x02"
+                                        and local_sig in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+                                    return prefix, end_abs
+                pos = tail.rfind(b"PK\x05\x06", 0, pos)
+    except Exception:
+        return None
+    return None
+
+
+def embedded_zip_info(path: str) -> Optional[tuple]:
+    """如果是「视频/其他数据 + ZIP」且 ZIP 前有真实前缀，返回 (prefix, end)。"""
+    return _zip_eocd_info(path)
+
+
+def _copy_range_pause(src: str, start: int, end: int, dst: str):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        fin.seek(start)
+        left = end - start
+        while left > 0:
+            PAUSE.wait_if_paused()
+            PAUSE.check_cancelled()
+            buf = fin.read(min(1024 * 1024, left))
+            if not buf:
+                break
+            fout.write(buf)
+            left -= len(buf)
+
+
+def carve_embedded_zip(path: str, dest: Optional[str] = None) -> Optional[tuple]:
+    """把 ZIP 前面的视频等前缀切掉，只把真正的 ZIP 段复制到临时 .zip。
+    返回 (临时文件路径, 前缀字节数)，不是内嵌 ZIP 返回 None。"""
+    info = embedded_zip_info(path)
+    if not info:
+        return None
+    prefix, end_abs = info
+    try:
+        tmpdir = _mk_temp("p7emb_", dest)
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", os.path.basename(path)) or "embedded"
+        tmp = os.path.join(tmpdir, safe + ".zip")
+        _copy_range_pause(path, prefix, end_abs, tmp)
+        return tmp, prefix
+    except TaskCancelled:
+        raise
+    except Exception:
+        return None
+
+
+def carve_embedded_archive(path: str, dest: Optional[str] = None) -> Optional[tuple]:
+    """内嵌压缩包提取：优先 ZIP（视频伪装最常见），其次 7z / RAR 签名。
+    返回 (临时文件路径, 格式, 前缀字节数) 或 None。"""
+    z = carve_embedded_zip(path, dest)
+    if z:
+        return z[0], "zip", z[1]
+    # 7z / RAR 前面塞大量垃圾：扫描签名（只做失败后的兜底）
+    sigs = ((b"7z\xbc\xaf\x27\x1c", "7z"),
+            (b"Rar!\x1a\x07\x01\x00", "rar"), (b"Rar!\x1a\x07\x00", "rar"))
+    try:
+        size = os.path.getsize(path)
+        if size < 64:
+            return None
+        chunk_sz = 4 * 1024 * 1024
+        overlap = 16
+        found = None
+        with open(path, "rb") as f:
+            offset = 0
+            prev = b""
+            while offset < size and found is None:
+                PAUSE.wait_if_paused()
+                PAUSE.check_cancelled()
+                data = f.read(chunk_sz)
+                if not data:
+                    break
+                buf = prev + data
+                base = offset - len(prev)
+                for sig, fmt in sigs:
+                    idx = buf.find(sig)
+                    while idx != -1:
+                        abs_off = base + idx
+                        if abs_off > 0:
+                            if fmt == "7z" and abs_off + 32 <= size:
+                                try:
+                                    with open(path, "rb") as fh:
+                                        fh.seek(abs_off)
+                                        hdr = fh.read(32)
+                                    _sz, _off = struct.unpack_from("<QQ", hdr, 12)
+                                    end_abs = abs_off + 32 + _off + _sz
+                                    if abs_off < end_abs <= size:
+                                        found = (abs_off, end_abs, fmt)
+                                        break
+                                except Exception:
+                                    pass
+                            else:
+                                found = (abs_off, size, fmt)
+                                break
+                        idx = buf.find(sig, idx + 1)
+                prev = buf[-overlap:]
+                offset += len(data)
+        if not found:
+            return None
+        start, end_abs, fmt = found
+        tmpdir = _mk_temp("p7emb_", dest)
+        safe = re.sub(r'[\\/:*?"<>|]+', "_", os.path.basename(path)) or "embedded"
+        tmp = os.path.join(tmpdir, safe + "." + fmt)
+        _copy_range_pause(path, start, end_abs, tmp)
+        return tmp, fmt, start
+    except TaskCancelled:
+        raise
+    except Exception:
+        return None
+
+
+def is_embedded_archive(path: str) -> bool:
+    try:
+        return embedded_zip_info(path) is not None
+    except Exception:
+        return False
+
+
 def detect_shell(path: str) -> Optional[str]:
     """识别外层是不是常见压缩壳（网盘分享常用这招防止在线解压）"""
     head = read_head(path, 8)
@@ -1113,6 +1280,9 @@ class SevenZip:
     def extract(self, archive: str, out_dir: str, password: str = "",
                 items: Optional[List[str]] = None, progress=None) -> (int, str):
         PAUSE.check_cancelled()
+        norm_vol = normalize_polluted_volume(archive)
+        if norm_vol:
+            archive = norm_vol
         # 目标路径可能是：不存在 / 是已有目录 / 是个文件 / 所在盘没有 / 没权限
         try:
             os.makedirs(out_dir, exist_ok=True)
@@ -1172,7 +1342,17 @@ class SevenZip:
           - 表头也加密、列不出目录的包：用 7z 逐个试列目录。
         on_try(i, total, pwd) 可选，用来给界面报轮询进度（不传密码原文也行）。
         """
+        norm_vol = normalize_polluted_volume(archive)
+        if norm_vol:
+            archive = norm_vol
         code, msg = self.extract(archive, out_dir, "", items, progress)
+        embedded_used = False
+        if code not in (OK, ERR_PASSWORD, ERR_CANCELLED):
+            emb = carve_embedded_archive(archive, out_dir)
+            if emb:
+                archive = emb[0]
+                embedded_used = True
+                code, msg = self.extract(archive, out_dir, "", items, progress)
         if code == ERR_CANCELLED:
             return ERR_CANCELLED, None, msg
         if code != ERR_PASSWORD:
@@ -1338,8 +1518,15 @@ class SevenZip:
         """
         result = {"code": ERR_NOT_ARCHIVE, "mode": "", "real_format": None,
                   "matched_password": None, "entries": [], "archive_used": archive,
-                  "message": "", "shell": None, "encrypted": False}
+                  "message": "", "shell": None, "encrypted": False,
+                  "volume_renamed": False}
         PAUSE.check_cancelled()
+        # 0. 插字分卷（OP452.7z.删除汉字部分001）：先自动整理成标准分卷名
+        norm_vol = normalize_polluted_volume(archive)
+        if norm_vol:
+            archive = norm_vol
+            result["archive_used"] = archive
+            result["volume_renamed"] = True
         msg = ""
 
         # 1. 递归剥壳：一直剥到出现 zip/7z/rar 为止（最多 5 层）
@@ -1347,8 +1534,8 @@ class SevenZip:
         inner = archive
         for _ in range(5):
             PAUSE.check_cancelled()
-            if sniff_format(inner):
-                break  # 已经是目标格式了
+            if sniff_format(inner) or embedded_zip_info(inner):
+                break  # 已经是目标格式，或视频后面藏着 ZIP，直接交给后面的内嵌提取
             # 1a. Python 库可解的外壳：lz4 / zstd / gzip / bzip2 / xz
             shell = detect_shell(inner)
             if shell:
@@ -1399,6 +1586,29 @@ class SevenZip:
                 return result
             msg = msg1 or msg
 
+        # 2a. 视频/其他数据后面藏了 ZIP：先切掉前缀再读（比让 7z 自己扫整段视频快得多）
+        emb_tried_zip = False
+        emb = carve_embedded_zip(archive, dest)
+        if emb:
+            emb_tried_zip = True
+            tmp_emb, emb_off = emb
+            emb_fmt = "zip"
+            code_e, pwd_e, entries_e, msg_e = self.open_archive(tmp_emb, passwords)
+            if code_e == OK:
+                result.update(code=OK, mode="embedded", real_format=emb_fmt,
+                              matched_password=pwd_e, entries=entries_e,
+                              archive_used=tmp_emb,
+                              encrypted=any(getattr(e, "encrypted", False) for e in entries_e),
+                              message=f"发现文件里内嵌了 {emb_fmt} 压缩包（前面有 {emb_off} 字节多余数据），已切出来直接读取")
+                return result
+            if code_e == ERR_PASSWORD:
+                result.update(code=ERR_PASSWORD, mode="embedded", real_format=emb_fmt,
+                              archive_used=tmp_emb,
+                              message=("这个文件前面是视频/其他数据，后面藏着一个加密压缩包"
+                                       "（连文件名都被加密了）。点「全解」会拿密码本继续试，"
+                                       "都不行再让你输入。"))
+                return result
+
         # 2. 原样试（7z 自带扫描，能吃到「前面塞了垃圾」的文件）
         code, pwd, entries, msg2 = self.open_archive(archive, passwords)
         if code == OK:
@@ -1418,6 +1628,28 @@ class SevenZip:
                           message=("这是个加密包，连文件名（表头）都被加密了，所以列不出内容。\n"
                                    "点「全解」会拿密码本里的密码挨个试，都不行再让你输入。"))
             return result
+
+        # 2b. 7z / RAR 签名被藏在长前缀后面：直接读失败后再扫描切出来
+        emb = None if emb_tried_zip else carve_embedded_archive(archive, dest)
+        if emb:
+            tmp_emb, emb_fmt, emb_off = emb
+            code_e, pwd_e, entries_e, msg_e = self.open_archive(tmp_emb, passwords)
+            if code_e == OK:
+                result.update(code=OK, mode="embedded", real_format=emb_fmt,
+                              matched_password=pwd_e, entries=entries_e,
+                              archive_used=tmp_emb,
+                              encrypted=any(getattr(e, "encrypted", False) for e in entries_e),
+                              message=f"发现文件里内嵌了 {emb_fmt} 压缩包（前面有 {emb_off} 字节多余数据），已切出来直接读取")
+                return result
+            if code_e == ERR_PASSWORD:
+                result.update(code=ERR_PASSWORD, mode="embedded", real_format=emb_fmt,
+                              archive_used=tmp_emb,
+                              message=("这个文件前面是视频/其他数据，后面藏着一个加密压缩包"
+                                       "（连文件名都被加密了）。点「全解」会拿密码本继续试，"
+                                       "都不行再让你输入。"))
+                return result
+            if emb_fmt == "zip":
+                msg = msg_e or msg
 
         # 3. 文件头识别 + 改名重试（用临时副本，不动原文件）
         fmt = sniff_format(archive)
@@ -1512,9 +1744,111 @@ class SevenZip:
 _VOL_PART_RE = re.compile(r"^(?P<stem>.+)\.part(?P<num>\d+)\.rar$", re.I)
 _VOL_NUM_RE = re.compile(r"^(?P<stem>.+)\.(?:7z|zip|rar)\.(?P<num>\d{3})$", re.I)
 _OLD_VOL_RE = re.compile(r"^(?P<stem>.+)\.(?:z|r)(?P<num>\d{2})$", re.I)
+# 下载站/网盘有时会在分卷号前插一段汉字：OP452.7z.删除汉字部分001
+_POLLUTED_VOL_RE = re.compile(
+    r"^(?P<stem>.+\.(?:7z|zip|rar))\.(?P<junk>.*\D)(?P<num>\d{3})$", re.I)
 
 ARCHIVE_SUFFIXES = (".7z", ".zip", ".rar", ".lz4", ".zst", ".zstd", ".gz", ".bz2",
-                    ".xz", ".lzma", ".tar", ".cab", ".tgz", ".tbz2")
+                    ".xz", ".lzma", ".tar", ".cab", ".tgz", ".tbz2",
+                    ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v")
+
+
+def parse_polluted_volume(name: str):
+    """识别 OP452.7z.删除汉字部分001 这类插字分卷。
+    返回 (标准文件名前缀, 插入的杂字, 卷号)；不是这类名字返回 None。"""
+    m = _POLLUTED_VOL_RE.match(name or "")
+    if not m:
+        return None
+    return m.group("stem"), m.group("junk"), int(m.group("num"))
+
+
+def normalize_polluted_volume(path: str) -> Optional[str]:
+    """发现插字分卷时，把同组文件自动改名成标准 xxx.7z.001 / .002 …。
+    任一步失败会尽量回滚；返回标准第一卷路径，不是插字分卷/整理失败返回 None。"""
+    ap = os.path.abspath(path)
+    d, name = os.path.split(ap)
+    info = parse_polluted_volume(name)
+    if not info:
+        return None
+    stem, junk, _num = info
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return None
+    parts = {}
+    for f in names:
+        inf = parse_polluted_volume(f)
+        if inf and inf[0] == stem and inf[1] == junk and 1 <= inf[2] <= 999:
+            parts[inf[2]] = os.path.join(d, f)
+    if 1 not in parts:
+        return None
+    # 标准名字不能撞上已有文件；撞了就在同目录换一个不冲突的前缀
+    def targets_for(st: str):
+        return {n: os.path.join(d, f"{st}.{n:03d}") for n in parts}
+
+    targets = targets_for(stem)
+    collide = any(os.path.exists(t) and os.path.abspath(t) != os.path.abspath(parts[n])
+                  for n, t in targets.items())
+    if collide:
+        root, ext = os.path.splitext(stem)
+        k = 1
+        while True:
+            cand = f"{root}_修复{'' if k == 1 else k}{ext}"
+            t = targets_for(cand)
+            if not any(os.path.exists(x) for x in t.values()):
+                stem = cand
+                targets = t
+                break
+            k += 1
+    renamed = []
+    try:
+        for n in sorted(parts):
+            if os.path.abspath(parts[n]) == os.path.abspath(targets[n]):
+                continue
+            os.rename(parts[n], targets[n])
+            renamed.append((targets[n], parts[n]))
+    except Exception:
+        for new_p, old_p in reversed(renamed):
+            try:
+                os.rename(new_p, old_p)
+            except OSError:
+                pass
+        return None
+    return targets[1]
+
+
+def dedupe_volume_inputs(paths: List[str]) -> List[str]:
+    """批量导入时把插字分卷组收成标准第一卷，并跳过非第一卷。"""
+    out: List[str] = []
+    seen = set()
+    for p in paths:
+        ap = os.path.abspath(p)
+        name = os.path.basename(ap)
+        info = parse_polluted_volume(name)
+        if info:
+            key = (os.path.dirname(ap), info[0], info[1])
+            if key in seen:
+                continue
+            seen.add(key)
+            norm = normalize_polluted_volume(ap)
+            if norm:
+                out.append(norm)
+            continue
+        vol = split_volume(name)
+        if vol:
+            key = (os.path.dirname(ap), vol[0])
+            if key in seen:
+                continue
+            seen.add(key)
+            if vol[2]:
+                out.append(ap)
+                continue
+            fv = first_volume(ap)
+            if fv:
+                out.append(fv)
+            continue
+        out.append(ap)
+    return out
 
 
 def split_volume(name: str):
@@ -1722,12 +2056,73 @@ def find_archives_in(dirpath: str, skip: Optional[set] = None,
         f = os.path.basename(p)
         if f.lower().endswith(NOT_ARCHIVE_EXTS):
             continue  # 披着 zip 皮的普通数据文件，不拆
+        pinfo = parse_polluted_volume(f)
+        if pinfo:
+            if pinfo[2] != 1:
+                continue  # 插字分卷非第一卷，跟着第一卷走
+            norm = normalize_polluted_volume(p)
+            if not norm:
+                continue
+            p = norm
+            f = os.path.basename(p)
+            if sniff_format(p):
+                found.append(p)
+            continue
         vol = split_volume(f)
         if vol and not vol[2]:
             continue  # 非第一卷，跟着第一卷走
         if sniff_format(p):
             found.append(p)
+            continue
+        # 视频后面藏 ZIP：按文件尾的 ZIP 目录判断，真正解压时再切前缀
+        if f.lower().endswith(VIDEO_EXTS) and embedded_zip_info(p):
+            found.append(ap)
     return found
+
+
+def collect_archives_in_dir(root: str, max_files: int = 5000):
+    """扫描一个文件夹（含所有子目录），返回 (压缩包入口列表, 是否被数量上限截断)。
+    用于「导入文件夹批量解压」：按文件头/文件尾识别，不只看后缀；分卷只收第一卷。"""
+    found: List[str] = []
+    if not root or not os.path.isdir(root):
+        return found, False
+    seen_n = 0
+    truncated = False
+    for dirpath, dirs, files in os.walk(root):
+        dirs.sort(key=str.lower)
+        files.sort(key=str.lower)
+        for f in files:
+            PAUSE.check_cancelled()
+            seen_n += 1
+            if seen_n > max_files:
+                truncated = True
+                return found, truncated
+            p = os.path.join(dirpath, f)
+            low = f.lower()
+            if low.endswith(NOT_ARCHIVE_EXTS):
+                continue
+            pinfo = parse_polluted_volume(f)
+            if pinfo:
+                if pinfo[2] != 1:
+                    continue
+                norm = normalize_polluted_volume(p)
+                if norm and sniff_format(norm):
+                    found.append(norm)
+                continue
+            vol = split_volume(f)
+            if vol:
+                if not vol[2]:
+                    continue
+                fv = first_volume(p)
+                if fv and fv not in found:
+                    found.append(fv)
+                continue
+            if sniff_format(p):
+                found.append(p)
+                continue
+            if low.endswith(VIDEO_EXTS) and embedded_zip_info(p):
+                found.append(p)
+    return found, truncated
 
 
 def delete_with_volumes(entry: str) -> int:
@@ -1737,12 +2132,22 @@ def delete_with_volumes(entry: str) -> int:
     base = os.path.basename(entry)
     targets = []
     vol = split_volume(base)
+    pinfo = parse_polluted_volume(base)
     if vol:
         stem = vol[0]
         try:
             for f in os.listdir(d):
                 v = split_volume(f)
                 if v and v[0] == stem:
+                    targets.append(os.path.join(d, f))
+        except Exception:
+            targets.append(entry)
+    elif pinfo:
+        stem, junk, _num = pinfo
+        try:
+            for f in os.listdir(d):
+                inf = parse_polluted_volume(f)
+                if inf and inf[0] == stem and inf[1] == junk:
                     targets.append(os.path.join(d, f))
         except Exception:
             targets.append(entry)

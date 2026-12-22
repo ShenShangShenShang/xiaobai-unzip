@@ -53,7 +53,9 @@ from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, ERR_CANCELLE
                   find_archives_in, out_dir_for, delete_with_volumes,
                   scan_password_hints, first_volume, split_volume, simple_passwords,
                   cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since, PAUSE,
-                  TaskCancelled, remove_compress_outputs)
+                  TaskCancelled, remove_compress_outputs,
+                  dedupe_volume_inputs, collect_archives_in_dir,
+                  carve_embedded_zip, is_embedded_archive)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
 # 进阶版才带壁纸包解析（Wallpaper Engine 的 scene.pkg）；精简版不导入
@@ -405,7 +407,7 @@ class App:
         self._poll()
 
         # 支持把文件拖到 exe 图标上（可以一次拖多个）
-        files = [a for a in sys.argv[1:] if os.path.isfile(a)]
+        files = [a for a in sys.argv[1:] if os.path.exists(a)]
         if files:
             self.root.after(300, lambda: self._handle_dropped_paths(files))
 
@@ -629,6 +631,9 @@ class App:
         self.btn_pick = self._rb(side, "选择压缩包", self.pick_archive, "primary",
                                  height=44, width=296, font_size=13, bold=True)
         self.btn_pick.pack(fill="x")
+        self.btn_pick_dir = self._rb(side, "导入文件夹批量解压", self.pick_archive_dir,
+                                     height=36, width=296)
+        self.btn_pick_dir.pack(fill="x", pady=(8, 0))
         self.arc_lbl = ttk.Label(side, text="未选择", foreground=self.P["sub"],
                                  wraplength=290, justify="left")
         self.arc_lbl.pack(fill="x", pady=(7, 0))
@@ -997,6 +1002,11 @@ class App:
         self.last_dropped = list(files)
         # 正在压缩/解压时又拖进来东西：另开一个窗口处理，不打断当前任务
         if self._busy and self._spawn_instance(files):
+            return
+        dirs = [p for p in files if os.path.isdir(p)]
+        plain = [p for p in files if os.path.isfile(p)]
+        if dirs:
+            self._scan_folders_async(dirs, plain, auto_start=False)
             return
         if len(files) == 1:
             self.batch = []
@@ -1485,8 +1495,69 @@ class App:
         else:
             self.add_batch(list(ps))
 
+    def pick_archive_dir(self):
+        """选一个文件夹：递归扫描里面所有压缩包，直接进批量解压。"""
+        if self._busy:
+            messagebox.showinfo("提示", "当前有任务在跑，先等它结束或取消，再导入文件夹")
+            return
+        d = filedialog.askdirectory(title="选择文件夹（自动扫描里面所有压缩包）")
+        if not d:
+            return
+        self._scan_folders_async([d], [], auto_start=True)
+
+    def _scan_folders_async(self, dirs, plain_files, auto_start=False):
+        if self._busy:
+            messagebox.showinfo("提示", "当前有任务在跑，先等它结束或取消，再导入文件夹")
+            return
+        self.arc_lbl.configure(text="正在扫描文件夹里的压缩包…", foreground=self.P["sub"])
+        dirs = list(dirs)
+        plain = list(plain_files)
+
+        def work():
+            try:
+                found = []
+                truncated = False
+                for d in dirs:
+                    fs, tr = collect_archives_in_dir(d)
+                    found.extend(fs)
+                    truncated = truncated or tr
+                for p in plain:
+                    found.append(p)
+                found = dedupe_volume_inputs(found)
+                # 去重保序
+                seen = set()
+                uniq = []
+                for p in found:
+                    ap = os.path.abspath(p)
+                    if ap not in seen:
+                        seen.add(ap)
+                        uniq.append(p)
+                self.msg_q.put(lambda: self._folder_scan_done(uniq, truncated, auto_start))
+            except TaskCancelled:
+                return
+            except Exception as e:
+                self.msg_q.put(lambda: messagebox.showwarning("扫描文件夹失败", str(e)[:300]))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _folder_scan_done(self, found, truncated, auto_start=False):
+        if not found:
+            self.arc_lbl.configure(text="未选择", foreground=self.P["sub"])
+            self.log("这个文件夹（含子文件夹）里没有找到压缩包")
+            messagebox.showinfo("导入文件夹", "这个文件夹（含子文件夹）里没有找到能识别的压缩包。")
+            return
+        self.log(f"文件夹扫描完成：找到 {len(found)} 个压缩包"
+                 + ("（文件太多，只扫了前 5000 个文件）" if truncated else ""))
+        self.add_batch(found)
+        if auto_start:
+            # 批量模式下「全部解压」走一次一个包的队列，自动开跑
+            self.do_extract(all_items=True)
+
     def add_batch(self, paths):
         """一次选/拖了多个包：进批量模式，点「全部解压」一次全部解完"""
+        paths = dedupe_volume_inputs(list(paths))
+        if not paths:
+            return
         self.batch = list(paths)
         self.archive = ""
         self.archive_used = ""
@@ -1522,6 +1593,10 @@ class App:
             self.log(f"[{i + 1}/{n}] {os.path.basename(p)}")
             try:
                 res = self.sz.smart_open(p, self._candidate_passwords())
+                if res.get("volume_renamed"):
+                    self.log("   分卷文件名带多余文字，已自动整理成标准分卷名")
+                if res.get("mode") == "embedded":
+                    self.log("   " + (res.get("message") or "识别到内嵌压缩包"))
                 if PAUSE.is_cancelled():
                     raise TaskCancelled()
                 if res["code"] == ERR_PASSWORD:
@@ -1680,7 +1755,7 @@ class App:
     def _open_meta(self, res):
         fmt = res.get("real_format") or os.path.splitext(self.archive)[1].lstrip(".") or "未知"
         mode = {"direct": "直接识别", "renamed": "改名重试成功",
-                "unwrapped": "已剥壳"}.get(res["mode"], "已识别")
+                "unwrapped": "已剥壳", "embedded": "已切掉前缀识别"}.get(res["mode"], "已识别")
         return fmt, mode
 
     def _open_ok(self, res):
@@ -1696,6 +1771,10 @@ class App:
         self._fill_tree(self.entries)
         self.out_var.set(self._unzip_default_out(self.archive, self.entries))
         self.log(f"打开 {os.path.basename(self.archive)}：{fmt}，{len(self.entries)} 项，{pwd}")
+        if res.get("volume_renamed"):
+            self.log("   分卷文件名带多余文字，已自动整理成标准分卷名")
+        if res.get("mode") == "embedded":
+            self.log("   " + (res.get("message") or "已切掉前面的视频/杂数据，识别到内嵌压缩包"))
 
     def _open_locked(self, res):
         """表头加密，内容暂时看不到，但照样可以点解压"""
@@ -2029,8 +2108,11 @@ class App:
                     self.msg_q.put(self._refresh_pwd_tree_safe)
                 if layer >= 2:
                     PAUSE.check_cancelled()
-                    n = delete_with_volumes(arc)
-                    self.log(f"   ↳ 已清掉中间包 {os.path.basename(arc)}（连同分卷共 {n} 个文件）")
+                    if is_embedded_archive(arc):
+                        self.log(f"   ↳ 保留带内嵌压缩包的媒体文件 {os.path.basename(arc)}")
+                    else:
+                        n = delete_with_volumes(arc)
+                        self.log(f"   ↳ 已清掉中间包 {os.path.basename(arc)}（连同分卷共 {n} 个文件）")
                 # 只嗅探这一层真正产出的文件：条目清单直接映射成路径，
                 # 不再对输出目录做整目录快照（输出目录可能是几十万个文件的老库）
                 outs, nf, nb = self._layer_outputs(arc, dst)
@@ -2141,6 +2223,10 @@ class App:
         拿不到清单（包头加密、包损坏）时返回 None，交给 find_archives_in 自己扫。"""
         try:
             c, ents, _ = self.sz.list_entries(arc, self.password or "")
+            if c != OK and is_embedded_archive(arc):
+                emb = carve_embedded_zip(arc, dst)
+                if emb:
+                    c, ents, _ = self.sz.list_entries(emb[0], self.password or "")
         except Exception:
             return None, 0, 0
         if c != OK or not ents:
@@ -3051,7 +3137,7 @@ endlocal
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v2.10.5（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 壁纸包）"),
+            ("版本", "v2.10.6（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 内嵌压缩包 / 文件夹批量）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),

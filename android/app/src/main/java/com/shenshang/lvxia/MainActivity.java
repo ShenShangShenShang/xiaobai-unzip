@@ -47,8 +47,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -61,6 +63,7 @@ public class MainActivity extends Activity {
     private static final int REQ_COMP_FILES = 2002;
     private static final int REQ_COMP_TREE = 2003;
     private static final int REQ_IMPORT_PWD = 2004;
+    private static final int REQ_PICK_TREE = 2005;
     private static final int MAX_DEPTH = 5;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -132,6 +135,7 @@ public class MainActivity extends Activity {
     private EditText compPwdInput;
     private TextView btnOpenDir, btnOpenFile, btnAgain;
     private final List<String> queueFailures = new ArrayList<>();
+    private final List<File> queueTempDirs = new ArrayList<>();
     private int queueTotal = 0;
     private volatile CountDownLatch passwordLatch;
     private volatile String passwordAnswer;
@@ -165,7 +169,8 @@ public class MainActivity extends Activity {
         String[] ext = {".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".xz",
                 ".zst", ".lz4", ".iso", ".cab", ".arj", ".lzh", ".z", ".jar", ".001"};
         for (String e : ext) if (n.endsWith(e)) return true;
-        return n.matches(".*\\.\\d{3}");
+        if (n.matches(".*\\.\\d{3}")) return true;
+        return Util.parsePollutedVolume(name) != null;
     }
 
     /**
@@ -333,6 +338,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 56));
         blp.topMargin = UiKit.dp(this, 20);
         root.addView(btnPick, blp);
+
+        TextView btnPickDir = UiKit.button(this, "导入文件夹批量解压", false);
+        btnPickDir.setOnClickListener(v -> pickFolder());
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, UiKit.dp(this, 48));
+        dlp.topMargin = UiKit.dp(this, 8);
+        root.addView(btnPickDir, dlp);
 
         TextView btnComp = UiKit.button(this, "新建压缩包（打包）", false);
         btnComp.setOnClickListener(v -> showCompressSheet());
@@ -1893,6 +1905,52 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickFolder() {
+        if (worker != null && worker.isAlive()) {
+            toast("当前有任务在跑，先等它结束或取消");
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(i, REQ_PICK_TREE);
+        } catch (Exception e) {
+            toast("没有找到文件夹选择器");
+        }
+    }
+
+    /** 递归扫描 SAF 文件夹里的压缩包入口（分卷只收第一卷，跳过文档/安装包） */
+    private void walkTreeForArchives(Uri treeUri, String docId, String prefix,
+                                     java.util.TreeMap<String, Uri> out, int depth, int[] scanned) {
+        if (depth > 12 || out == null) return;
+        if (scanned[0] > 5000) return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
+        ContentResolver cr = getContentResolver();
+        try (Cursor c = cr.query(children, new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                if (scanned[0] > 5000) return;
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (id == null || name == null) continue;
+                String arc = prefix.isEmpty() ? name : prefix + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    walkTreeForArchives(treeUri, id, arc, out, depth + 1, scanned);
+                } else {
+                    scanned[0]++;
+                    if (Util.isArchiveEntryName(name) || Util.parsePollutedVolume(name) != null) {
+                        out.put(arc, DocumentsContract.buildDocumentUriUsingTree(treeUri, id));
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -1938,6 +1996,30 @@ public class MainActivity extends Activity {
                     post(() -> toast("读文件夹失败：" + e.getMessage()));
                 }
             }, "lvxia-tree").start();
+            return;
+        }
+        if (requestCode == REQ_PICK_TREE) {
+            final Uri tree = data.getData();
+            if (tree == null) return;
+            takeReadWrite(tree, true);
+            toast("正在扫描文件夹里的压缩包…");
+            new Thread(() -> {
+                List<Uri> found = new ArrayList<>();
+                try {
+                    java.util.TreeMap<String, Uri> acc = new java.util.TreeMap<>();
+                    walkTreeForArchives(tree, DocumentsContract.getTreeDocumentId(tree), "",
+                            acc, 0, new int[]{0});
+                    found.addAll(acc.values());
+                } catch (Throwable ignored) { }
+                post(() -> {
+                    if (found.isEmpty()) {
+                        toast("这个文件夹（含子文件夹）里没有找到压缩包");
+                    } else {
+                        toast("找到 " + found.size() + " 个压缩包，开始批量解压");
+                        startQueue(found);
+                    }
+                });
+            }, "lvxia-unzip-tree").start();
             return;
         }
 
@@ -1995,6 +2077,7 @@ public class MainActivity extends Activity {
         }
         cancelled = false;
         queueFailures.clear();
+        cleanupQueueTemps();
         queueTotal = uris.size();
         resultCard.setVisibility(View.GONE);
         taskCard.setVisibility(View.VISIBLE);
@@ -2006,15 +2089,18 @@ public class MainActivity extends Activity {
         final String dirSnap = thisUnzipDir();
         thisUnzipDirText = dirSnap;
         worker = new Thread(() -> {
-            for (int idx = 0; idx < uris.size(); idx++) {
+            List<Uri> prepared = prepareQueueUris(uris);
+            post(() -> { queueTotal = prepared.size(); });
+            for (int idx = 0; idx < prepared.size(); idx++) {
                 if (cancelled) break;
-                Uri u = uris.get(idx);
+                Uri u = prepared.get(idx);
                 String name = displayName(u);
-                postTaskName(name, (idx + 1) + "/" + uris.size());
+                postTaskName(name, (idx + 1) + "/" + prepared.size());
                 runOne(u, name, dirSnap);
             }
             post(() -> {
                 hideTaskButtons();
+                cleanupQueueTemps();
                 if (!cancelled) {
                     appendLog("全部完成。");
                     showQueueSummary();
@@ -2022,6 +2108,110 @@ public class MainActivity extends Activity {
             });
         }, "lvxia-worker");
         worker.start();
+    }
+
+    private static class QueueVol {
+        int num;
+        Uri uri;
+        QueueVol(int num, Uri uri) { this.num = num; this.uri = uri; }
+    }
+
+    private void cleanupQueueTemps() {
+        for (File d : queueTempDirs) Util.deleteQuiet(d);
+        queueTempDirs.clear();
+    }
+
+    /**
+     * 从 SAF 多选/文件夹导入进来的插字分卷（content:// 路径拿不到同目录兄弟卷）：
+     * 先把同一组卷按顺序拼到 cache 里，再作为一个完整压缩包入队。
+     */
+    private List<Uri> prepareQueueUris(List<Uri> uris) {
+        Map<String, List<QueueVol>> groups = new LinkedHashMap<>();
+        Map<String, String> stems = new LinkedHashMap<>();
+        for (Uri u : uris) {
+            String name = displayName(u);
+            Util.PollutedVolume pv = Util.parsePollutedVolume(name);
+            if (pv == null) continue;
+            String dirKey = "";
+            try {
+                if (!"file".equals(u.getScheme())) {
+                    String docId = DocumentsContract.getDocumentId(u);
+                    int slash = docId.lastIndexOf('/');
+                    if (slash >= 0) dirKey = docId.substring(0, slash);
+                } else {
+                    File f = new File(u.getPath());
+                    dirKey = f.getParent() == null ? "" : f.getParent();
+                }
+            } catch (Throwable ignored) { }
+            String key = dirKey + "\u0000" + pv.stem + "\u0000" + pv.junk;
+            groups.computeIfAbsent(key, k -> new ArrayList<>()).add(new QueueVol(pv.num, u));
+            stems.putIfAbsent(key, pv.stem);
+        }
+        if (groups.isEmpty()) return new ArrayList<>(uris);
+
+        Map<String, Uri> merged = new LinkedHashMap<>();
+        for (Map.Entry<String, List<QueueVol>> e : groups.entrySet()) {
+            List<QueueVol> parts = e.getValue();
+            Collections.sort(parts, (a, b) -> Integer.compare(a.num, b.num));
+            try {
+                File dir = new File(getCacheDir(), "qmerge_" + System.currentTimeMillis()
+                        + "_" + Math.abs(e.getKey().hashCode()));
+                if (!dir.mkdirs() && !dir.isDirectory()) continue;
+                String stem = stems.get(e.getKey());
+                File dst = new File(dir, stem == null ? "merged.7z" : stem);
+                try (OutputStream out = new FileOutputStream(dst)) {
+                    byte[] buf = new byte[1 << 16];
+                    for (QueueVol v : parts) {
+                        InputStream in;
+                        if ("file".equals(v.uri.getScheme())) {
+                            in = new FileInputStream(new File(v.uri.getPath()));
+                        } else {
+                            in = getContentResolver().openInputStream(v.uri);
+                        }
+                        if (in == null) continue;
+                        try {
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        } finally {
+                            in.close();
+                        }
+                    }
+                }
+                if (dst.length() > 0) {
+                    queueTempDirs.add(dir);
+                    merged.put(e.getKey(), Uri.fromFile(dst));
+                } else {
+                    Util.deleteQuiet(dir);
+                }
+            } catch (Throwable ignored) { }
+        }
+
+        List<Uri> out = new ArrayList<>();
+        java.util.Set<String> added = new java.util.HashSet<>();
+        for (Uri u : uris) {
+            String name = displayName(u);
+            Util.PollutedVolume pv = Util.parsePollutedVolume(name);
+            if (pv == null) {
+                out.add(u);
+                continue;
+            }
+            String dirKey = "";
+            try {
+                if (!"file".equals(u.getScheme())) {
+                    String docId = DocumentsContract.getDocumentId(u);
+                    int slash = docId.lastIndexOf('/');
+                    if (slash >= 0) dirKey = docId.substring(0, slash);
+                } else {
+                    File f = new File(u.getPath());
+                    dirKey = f.getParent() == null ? "" : f.getParent();
+                }
+            } catch (Throwable ignored) { }
+            String key = dirKey + "\u0000" + pv.stem + "\u0000" + pv.junk;
+            if (!added.add(key)) continue;
+            Uri m = merged.get(key);
+            out.add(m != null ? m : u);
+        }
+        return out;
     }
 
     /** 探测失败不等于包坏了：.7z 由纯 Java 引擎照样能解，别在这里把包判死 */
@@ -2038,18 +2228,33 @@ public class MainActivity extends Activity {
     private ArchiveEngine.Info probeRobust(ArchiveEngine.Source src, List<String> pwds, String name)
             throws Exception {
         String lower = name == null ? "" : name.toLowerCase(Locale.US);
-        boolean is7z = lower.endsWith(".7z") || Util.isSplitFirst(name);
-        boolean isRar = lower.endsWith(".rar") || Util.isSplitFirst(name);
+        Util.PollutedVolume pvName = Util.parsePollutedVolume(name);
+        String pvStem = pvName == null ? "" : pvName.stem.toLowerCase(Locale.US);
+        boolean is7z = lower.endsWith(".7z") || Util.isSplitFirst(name)
+                || pvStem.endsWith(".7z");
+        boolean isRar = lower.endsWith(".rar") || Util.isSplitFirst(name)
+                || pvStem.endsWith(".rar");
         boolean isTarGz = lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
+        boolean maybeEmbedded = Util.isVideoName(name);
         ArchiveEngine.Info info;
         try {
             info = ArchiveEngine.probe(src, pwds);
         } catch (Throwable t) {
-            if (!is7z && !isRar && !isTarGz) throw t;
+            if (!is7z && !isRar && !isTarGz && !maybeEmbedded) throw t;
             info = null;
             post(() -> appendLog("没读到包头（" + t.getMessage() + "），交给 Java / 7-Zip 引擎自己判断"));
         }
         if (info != null && info.code == ArchiveEngine.OK) return info;
+        if (maybeEmbedded) {
+            // 视频后面可能藏着 ZIP；探测只看文件头会失败，先交给解压引擎切前缀试一次
+            ArchiveEngine.Info fresh = new ArchiveEngine.Info();
+            fresh.code = ArchiveEngine.OK;
+            fresh.entries = 0;
+            fresh.bytes = 0;
+            fresh.encrypted = false;
+            post(() -> appendLog("文件头不像压缩包，尝试按内嵌压缩包继续识别…"));
+            return fresh;
+        }
         if (isTarGz && (info == null || info.code != ArchiveEngine.ERR_PASSWORD)) {
             // libarchive 探测中文 tar.gz 时会在 pathname 转 locale 这一步就报错，
             // 但解压引擎本身能按 UTF-8 读，所以这里放行，让 TarGzEngine 去解。

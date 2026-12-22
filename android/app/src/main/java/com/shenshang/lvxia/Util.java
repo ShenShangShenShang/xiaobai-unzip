@@ -101,11 +101,50 @@ public final class Util {
                 || n.endsWith(".zipx") || n.endsWith(".jar") || n.endsWith(".apk")
                 || n.endsWith(".tar.gz") || n.endsWith(".tar.xz")
                 || n.endsWith(".zip删除") || n.endsWith(".7z删除") || n.endsWith(".rar删除")
-                || n.contains(".zip.") || n.contains(".7z.") || n.contains(".rar.");
+                || n.contains(".zip.") || n.contains(".7z.") || n.contains(".rar.")
+                || parsePollutedVolume(name) != null;
     }
 
-    /** 分卷包判断：xxx.001 / xxx.r00 / xxx.part1.rar 之类，不能单独删也不能递归 */
+    /** 插字分卷：OP452.7z.删除汉字部分001 */
+    public static final class PollutedVolume {
+        public final String stem;
+        public final String junk;
+        public final int num;
+
+        PollutedVolume(String stem, String junk, int num) {
+            this.stem = stem;
+            this.junk = junk;
+            this.num = num;
+        }
+    }
+
+    private static final Pattern POLLUTED_VOL = Pattern.compile(
+            "^(.+\\.(?:7z|zip|rar))\\.(.*\\D)(\\d{3})$",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+    public static PollutedVolume parsePollutedVolume(String name) {
+        if (name == null) return null;
+        java.util.regex.Matcher m = POLLUTED_VOL.matcher(name);
+        if (!m.matches()) return null;
+        try {
+            return new PollutedVolume(m.group(1), m.group(2), Integer.parseInt(m.group(3)));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    public static boolean isVideoName(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(Locale.US);
+        String[] exts = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
+                ".ts", ".m4v", ".mpg", ".mpeg", ".rmvb", ".rm", ".3gp", ".m2ts", ".vob", ".ogv"};
+        for (String e : exts) if (n.endsWith(e)) return true;
+        return false;
+    }
+
+    /** 分卷包判断：xxx.001 / xxx.r00 / xxx.part1.rar / 插字分卷 之类，不能单独删也不能递归 */
     public static boolean isVolumePart(String name) {
+        if (parsePollutedVolume(name) != null) return true;
         String n = name.toLowerCase(Locale.US);
         if (n.matches(".*\\.r\\d\\d")) return true;
         if (n.matches(".*\\.part\\d+\\.rar")) return true;
@@ -116,6 +155,55 @@ public final class Util {
     /** 是不是 xxx.001 这种分卷的第一块 */
     public static boolean isSplitFirst(String name) {
         return name != null && name.toLowerCase(Locale.US).matches(".*\\.001$");
+    }
+
+    /** 文件夹批量导入时的候选：压缩包入口，跳过非第一卷/普通文档/插字分卷的后续卷 */
+    public static boolean isArchiveEntryName(String name) {
+        if (name == null) return false;
+        PollutedVolume pv = parsePollutedVolume(name);
+        if (pv != null) return pv.num == 1;
+        String n = name.toLowerCase(Locale.US);
+        if (!looksArchive(name)) return false;
+        String[] skip = {".apk", ".jar", ".docx", ".xlsx", ".pptx", ".epub", ".odt",
+                ".ods", ".odp", ".whl", ".nupkg", ".vsix", ".ipa", ".xpi", ".crx", ".aab"};
+        for (String e : skip) if (n.endsWith(e)) return false;
+        if (n.matches(".*\\.part\\d+\\.rar")) return n.endsWith(".part1.rar");
+        if (n.matches(".*\\.r\\d\\d")) return false;
+        if (n.matches(".*\\.\\d{3}$")) return n.endsWith(".001");
+        return true;
+    }
+
+    /** 把插字分卷（同目录同 stem、同插入文字）按卷号拼回一个临时整包（放 cache 里） */
+    public static File mergePollutedVolumes(File any, File cacheDir) throws IOException {
+        PollutedVolume target = parsePollutedVolume(any.getName());
+        if (target == null) return any;
+        File dir = any.getParentFile();
+        File[] all = dir == null ? null : dir.listFiles();
+        java.util.TreeMap<Integer, File> parts = new java.util.TreeMap<>();
+        if (all != null) {
+            for (File f : all) {
+                if (!f.isFile()) continue;
+                PollutedVolume pv = parsePollutedVolume(f.getName());
+                if (pv != null && pv.stem.equals(target.stem) && pv.junk.equals(target.junk)) {
+                    parts.put(pv.num, f);
+                }
+            }
+        }
+        if (!parts.containsKey(1)) return any;
+        if (cacheDir == null) cacheDir = dir != null ? dir : new File(System.getProperty("java.io.tmpdir"));
+        //noinspection ResultOfMethodCallIgnored
+        cacheDir.mkdirs();
+        File merged = new File(cacheDir, ".merged_p_" + System.currentTimeMillis() + "_" + parts.size());
+        try (OutputStream out = new FileOutputStream(merged)) {
+            byte[] buf = new byte[1 << 16];
+            for (File part : parts.values()) {
+                try (InputStream in = new FileInputStream(part)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+            }
+        }
+        return merged;
     }
 
     /** 把 xxx.001 / .002 / … 按顺序拼回一个整包，返回临时文件（放在 cache 里） */
@@ -152,7 +240,8 @@ public final class Util {
         String[] exts = {".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4",
                 ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".lz4", ".zst",
                 ".tgz", ".tbz", ".txz", ".cab", ".iso", ".zipx", ".jar", ".apk",
-                ".001", ".zip删除", ".7z删除", ".rar删除"};
+                ".001", ".zip删除", ".7z删除", ".rar删除",
+                ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v"};
         for (String e : exts) {
             if (lower.endsWith(e)) {
                 n = name.substring(0, name.length() - e.length());

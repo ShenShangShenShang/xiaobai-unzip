@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
+import android.net.Uri;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
@@ -156,6 +157,32 @@ public class UpdateFeaturesTest {
         File junk = new File(dir, "c.bin");
         Files.write(junk.toPath(), new byte[]{1, 2, 3, 4});
         assertEquals("other", ArchiveEngine.sniffPath(junk.getAbsolutePath()));
+    }
+
+    @Test
+    public void prepareQueueUris_mergesPollutedVolumesFromFileUris() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        File dir = Files.createTempDirectory("lvxia-qvol").toFile();
+        byte[] all = new byte[180000];
+        for (int i = 0; i < all.length; i++) all[i] = (byte) (i * 13 + 5);
+        File p1 = new File(dir, "OP452.7z.删除汉字部分001");
+        File p2 = new File(dir, "OP452.7z.删除汉字部分002");
+        try (FileOutputStream o1 = new FileOutputStream(p1); FileOutputStream o2 = new FileOutputStream(p2)) {
+            o1.write(all, 0, 70000);
+            o2.write(all, 70000, all.length - 70000);
+        }
+        Method m = MainActivity.class.getDeclaredMethod("prepareQueueUris", List.class);
+        m.setAccessible(true);
+        List<Uri> out = (List<Uri>) m.invoke(a,
+                Arrays.asList(Uri.fromFile(p1), Uri.fromFile(p2)));
+        assertEquals(1, out.size());
+        File merged = new File(out.get(0).getPath());
+        assertEquals("OP452.7z", merged.getName());
+        assertTrue("合并后的字节应与原分卷一致", Arrays.equals(all, Files.readAllBytes(merged.toPath())));
+        Method cleanup = MainActivity.class.getDeclaredMethod("cleanupQueueTemps");
+        cleanup.setAccessible(true);
+        cleanup.invoke(a);
+        assertFalse("任务收尾应清掉临时合并文件", merged.exists());
     }
 
     @Test

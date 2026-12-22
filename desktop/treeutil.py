@@ -61,7 +61,8 @@ def collect_extract_items(checked, dir_map):
 
 
 _STRIP_SUFS = (".001", ".002", ".003", ".7z", ".zip", ".rar", ".lz4", ".zst",
-               ".zstd", ".gz", ".gzip", ".bz2", ".xz", ".lzma", ".tar", ".cab", ".z")
+               ".zstd", ".gz", ".gzip", ".bz2", ".xz", ".lzma", ".tar", ".cab", ".z",
+               ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v")
 
 _KNOWN_ARC = r"7z|zip|rar|tar|gz|gzip|bz2|xz|lzma|lz4|zst|zstd|cab|tgz"
 

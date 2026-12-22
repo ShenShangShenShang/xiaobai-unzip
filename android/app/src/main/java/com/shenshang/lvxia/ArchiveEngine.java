@@ -8,10 +8,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -402,16 +405,152 @@ public final class ArchiveEngine {
         return false;
     }
 
+    // ---------------------------------------------------------------- 视频等数据后面藏 ZIP
+
+    private static final byte[] ZIP_EOCD = {'P', 'K', 5, 6};
+
+    private static int lastIndexOf(byte[] data, byte[] pat, int from) {
+        int max = Math.min(from, data.length - pat.length);
+        outer:
+        for (int i = max; i >= 0; i--) {
+            for (int j = 0; j < pat.length; j++) {
+                if (data[i + j] != pat[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    /** 找前面拼了视频/杂数据的 ZIP 的准确字节范围 [prefix, end]；普通 ZIP 或找不到返回 null。 */
+    private static long[] embeddedZipRange(File f) {
+        if (f == null || !f.isFile()) return null;
+        long size = f.length();
+        if (size < 22) return null;
+        int tailLen = (int) Math.min(size, 22L + 65535L + 1024L * 1024L);
+        byte[] tail = new byte[tailLen];
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            raf.seek(size - tailLen);
+            raf.readFully(tail);
+            int pos = lastIndexOf(tail, ZIP_EOCD, tailLen - ZIP_EOCD.length);
+            while (pos >= 0) {
+                if (pos + 22 <= tailLen) {
+                    ByteBuffer bb = ByteBuffer.wrap(tail, pos, 22).order(ByteOrder.LITTLE_ENDIAN);
+                    int sig = bb.getInt();
+                    if (sig == 0x06054b50) {
+                        bb.getShort(); // disk
+                        bb.getShort(); // cd disk
+                        bb.getShort(); // entries on disk
+                        int nTotal = bb.getShort() & 0xffff;
+                        long cdSize = bb.getInt() & 0xffffffffL;
+                        long cdOffset = bb.getInt() & 0xffffffffL;
+                        int commentLen = bb.getShort() & 0xffff;
+                        if (cdSize != 0xffffffffL && cdOffset != 0xffffffffL && nTotal != 0xffff) {
+                            long eocdAbs = size - tailLen + pos;
+                            long endAbs = eocdAbs + 22 + commentLen;
+                            if (endAbs <= size) {
+                                long prefix = eocdAbs - cdSize - cdOffset;
+                                if (prefix > 0 && prefix < eocdAbs && prefix + cdSize <= eocdAbs) {
+                                    byte[] cdSig = new byte[]{'P', 'K', 1, 2};
+                                    byte[] localSig = new byte[4];
+                                    if (nTotal > 0) {
+                                        raf.seek(prefix + cdOffset);
+                                        raf.readFully(cdSig);
+                                    }
+                                    raf.seek(prefix);
+                                    raf.readFully(localSig);
+                                    boolean cdOk = nTotal == 0 || Arrays.equals(cdSig, new byte[]{'P', 'K', 1, 2});
+                                    boolean localOk = (localSig[0] == 'P' && localSig[1] == 'K'
+                                            && ((localSig[2] == 3 && localSig[3] == 4)
+                                            || (localSig[2] == 5 && localSig[3] == 6)
+                                            || (localSig[2] == 7 && localSig[3] == 8)));
+                                    if (cdOk && localOk) return new long[]{prefix, endAbs};
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = lastIndexOf(tail, ZIP_EOCD, pos - 1);
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    public static boolean hasEmbeddedZip(File f) {
+        return embeddedZipRange(f) != null;
+    }
+
+    /** 把内嵌 ZIP 从视频/杂数据里切出来，放到 cache；不是内嵌 ZIP 返回 null。 */
+    public static File carveEmbeddedZip(File src, File cacheDir) {
+        long[] range = embeddedZipRange(src);
+        if (range == null) return null;
+        File dir = cacheDir != null ? cacheDir : src.getParentFile();
+        if (dir == null) return null;
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        File dst = new File(dir, ".embedded_" + System.currentTimeMillis() + "_"
+                + System.nanoTime() + ".zip");
+        try (RandomAccessFile raf = new RandomAccessFile(src, "r");
+             OutputStream out = new FileOutputStream(dst)) {
+            raf.seek(range[0]);
+            long left = range[1] - range[0];
+            byte[] buf = new byte[1 << 16];
+            while (left > 0) {
+                int n = raf.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n <= 0) break;
+                out.write(buf, 0, n);
+                left -= n;
+            }
+            return dst;
+        } catch (Throwable t) {
+            Util.deleteQuiet(dst);
+            return null;
+        }
+    }
+
     /**
      * 单层解压：.7z 先走纯 Java（支持 AES 加密和加密头），
      * 其余走 libarchive；两边都不行时再试内置的 7-Zip 可执行引擎。
      */
     public static int extractOneAuto(android.content.Context ctx, String path, String displayName,
                                      File outDir, List<String> pwd, Cb cb) {
-        // .001 分卷先拼回整包（7-Zip 的分卷就是纯字节切分）
         File first = new File(path);
         File merged = null;
+        File carved = null;
         try {
+            // 插字分卷（OP452.7z.删除汉字部分001）：同组卷按顺序拼回整包
+            Util.PollutedVolume pv = Util.parsePollutedVolume(first.getName());
+            if (pv == null && displayName != null) pv = Util.parsePollutedVolume(displayName);
+            if (pv != null) {
+                File srcVol = first;
+                boolean byRealName = Util.parsePollutedVolume(first.getName()) != null;
+                if (byRealName) {
+                    File mergedPv = Util.mergePollutedVolumes(first, ctx.getCacheDir());
+                    if (mergedPv != null && !mergedPv.equals(first)) merged = mergedPv;
+                } else {
+                    // 通过 content:// 拿到的 /proc/.../fd/N 路径：拿不到同目录兄弟卷，
+                    // 先按正常卷名复制一份到 cache 尝试（单卷包可直接解开）
+                    File tmp = new File(ctx.getCacheDir(), ".polluted_" + System.currentTimeMillis()
+                            + "_" + pv.stem + "." + String.format(Locale.US, "%03d", pv.num));
+                    try (InputStream in = new FileInputStream(first);
+                         OutputStream out = new FileOutputStream(tmp)) {
+                        byte[] buf = new byte[1 << 16];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    if (tmp.length() > 0) {
+                        merged = tmp;
+                        srcVol = tmp;
+                    }
+                }
+                if (merged != null && !merged.equals(first)) {
+                    if (cb != null) cb.onLog((byRealName ? "插字分卷自动整理合并：" : "插字分卷按标准卷名读取：")
+                            + displayName + " … → " + Util.size(merged.length()));
+                    String dn = displayName == null ? pv.stem : displayName;
+                    dn = Util.stripArchiveExt(dn);
+                    return extractOneAutoInner(ctx, merged.getAbsolutePath(), dn, outDir, pwd, cb);
+                }
+            }
+            // .001 分卷先拼回整包（7-Zip 的分卷就是纯字节切分）
             if (Util.isSplitFirst(first.getName())) {
                 merged = Util.mergeVolumes(first, ctx.getCacheDir());
                 if (cb != null) cb.onLog("分卷合并：" + first.getName() + " … → " + Util.size(merged.length()));
@@ -419,12 +558,21 @@ public final class ArchiveEngine {
                 if (dn != null && Util.isSplitFirst(dn)) dn = dn.substring(0, dn.length() - 4);   // 去掉 ".001"
                 return extractOneAutoInner(ctx, merged.getAbsolutePath(), dn, outDir, pwd, cb);
             }
+            // 视频等数据后面藏 ZIP：文件头认不出时才切出真正的 ZIP 段
+            if ("other".equals(sniffPath(path))) {
+                carved = carveEmbeddedZip(first, ctx.getCacheDir());
+                if (carved != null) {
+                    if (cb != null) cb.onLog("发现文件里内嵌 ZIP（前面有多余数据），已切出来读取");
+                    return extractOneAutoInner(ctx, carved.getAbsolutePath(), displayName, outDir, pwd, cb);
+                }
+            }
             return extractOneAutoInner(ctx, path, displayName, outDir, pwd, cb);
         } catch (Throwable t) {
-            if (cb != null) cb.onLog("分卷合并失败：" + t.getMessage());
+            if (cb != null) cb.onLog("分卷合并/预处理失败：" + t.getMessage());
             return ERR_OTHER;
         } finally {
             if (merged != null && merged != first) Util.deleteQuiet(merged);
+            if (carved != null) Util.deleteQuiet(carved);
         }
     }
 
@@ -621,7 +769,8 @@ public final class ArchiveEngine {
             List<File> nested = findNestedArchives(cur);
             java.util.Iterator<File> it = nested.iterator();
             while (it.hasNext()) {
-                if (!sevenZipCanHandle(it.next().getName())) it.remove();
+                File nf = it.next();
+                if (!sevenZipCanHandle(nf.getName()) && !hasEmbeddedZip(nf)) it.remove();
             }
             if (nested.isEmpty()) break;
 
@@ -640,7 +789,7 @@ public final class ArchiveEngine {
                 if (nc == OK) {
                     any = true;
                     if (cb != null) cb.onLog("剥壳：" + nest.getName() + " → " + nestOut.getName());
-                    if (!Util.isVolumePart(nest.getName())) Util.deleteQuiet(nest);
+                    if (!Util.isVolumePart(nest.getName()) && !hasEmbeddedZip(nest)) Util.deleteQuiet(nest);
                 } else if (nc == ERR_PASSWORD) {
                     res.code = ERR_PASSWORD;
                     res.message = "内层 " + nest.getName() + " 的密码不对";
@@ -722,7 +871,10 @@ public final class ArchiveEngine {
                 continue;
             }
             String n = f.getName().toLowerCase(Locale.US);
-            if (!Util.looksArchive(n)) continue;
+            boolean namedArchive = Util.looksArchive(n);
+            if (!namedArchive) {
+                if (!Util.isVideoName(n) || !hasEmbeddedZip(f)) continue;
+            }
             if (Util.isVolumePart(n)) continue;
             boolean skip = false;
             for (String bad : NOT_RECURSIVE) if (n.endsWith(bad)) { skip = true; break; }
