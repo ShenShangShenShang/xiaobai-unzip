@@ -586,6 +586,7 @@ public final class ArchiveEngine {
         File root = baseDir;
         if (topEntries != 1) root = new File(baseDir, Util.stripArchiveExt(archiveName));
         res.rootDir = root;
+        boolean rootExisted = root.exists();
         //noinspection ResultOfMethodCallIgnored
         root.mkdirs();
 
@@ -600,6 +601,10 @@ public final class ArchiveEngine {
         if (code != OK) {
             res.code = code;
             res.message = code == ERR_PASSWORD ? "密码都不对" : "没解开";
+            if (code == ERR_CANCELLED) {
+                res.message = "已取消";
+                cleanupCancelledOutputs(root, before, rootExisted);
+            }
             return res;
         }
         res.layers = 1;
@@ -607,7 +612,12 @@ public final class ArchiveEngine {
 
         File cur = root;
         for (int depth = 2; depth <= maxDepth; depth++) {
-            if (cb != null && cb.isCancelled()) { res.code = ERR_CANCELLED; res.message = "已取消"; return res; }
+            if (cb != null && cb.isCancelled()) {
+                res.code = ERR_CANCELLED;
+                res.message = "已取消";
+                cleanupCancelledOutputs(root, before, rootExisted);
+                return res;
+            }
             List<File> nested = findNestedArchives(cur);
             java.util.Iterator<File> it = nested.iterator();
             while (it.hasNext()) {
@@ -617,7 +627,12 @@ public final class ArchiveEngine {
 
             boolean any = false;
             for (File nest : nested) {
-                if (cb != null && cb.isCancelled()) { res.code = ERR_CANCELLED; return res; }
+                if (cb != null && cb.isCancelled()) {
+                    res.code = ERR_CANCELLED;
+                    res.message = "已取消";
+                    cleanupCancelledOutputs(root, before, rootExisted);
+                    return res;
+                }
                 if (cb != null) cb.onLayer(depth, nest.getName());
                 File nestOut = new File(nest.getParentFile(), Util.stripArchiveExt(nest.getName()));
                 if (nestOut.getAbsolutePath().equals(nest.getAbsolutePath())) nestOut = new File(nest.getParentFile(), nest.getName() + "_x");
@@ -632,6 +647,8 @@ public final class ArchiveEngine {
                     break;
                 } else if (nc == ERR_CANCELLED) {
                     res.code = ERR_CANCELLED;
+                    res.message = "已取消";
+                    cleanupCancelledOutputs(root, before, rootExisted);
                     return res;
                 } else {
                     if (cb != null) cb.onLog("跳过 " + nest.getName() + "：打不开");
@@ -641,6 +658,13 @@ public final class ArchiveEngine {
             if (!any) break;
             res.layers = depth;
             cur = root;
+        }
+
+        if (cb != null && cb.isCancelled()) {
+            res.code = ERR_CANCELLED;
+            res.message = "已取消";
+            cleanupCancelledOutputs(root, before, rootExisted);
+            return res;
         }
 
         long[] c = SevenZip.countTree(root);
@@ -658,6 +682,27 @@ public final class ArchiveEngine {
             res.message = "解出来的东西是空的，这个包可能有问题";
         }
         return res;
+    }
+
+    /**
+     * 取消时把这次任务新产生的东西清掉：根目录里解压前没有的顶层文件/文件夹全删；
+     * 如果根目录本身是这次新建的，空了也一起删掉。解压前已有的文件不动。
+     */
+    private static void cleanupCancelledOutputs(File root, java.util.Set<String> before, boolean rootExisted) {
+        if (root == null) return;
+        File[] kids = root.listFiles();
+        if (kids != null) {
+            for (File f : kids) {
+                if (!before.contains(f.getName())) Util.deleteQuiet(f);
+            }
+        }
+        if (!rootExisted) {
+            File[] left = root.listFiles();
+            if (left != null && left.length == 0) {
+                //noinspection ResultOfMethodCallIgnored
+                root.delete();
+            }
+        }
     }
 
     /** 找目录里还能继续解的包（排除文档类 zip 容器、分卷、空文件） */

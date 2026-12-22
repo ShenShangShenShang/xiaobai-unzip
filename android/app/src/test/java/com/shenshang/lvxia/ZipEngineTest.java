@@ -1,6 +1,7 @@
 package com.shenshang.lvxia;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -15,7 +16,11 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 @RunWith(RobolectricTestRunner.class)
 public class ZipEngineTest {
@@ -98,6 +103,86 @@ public class ZipEngineTest {
         File f = new File(out, "hello.txt");
         assertTrue(f.isFile());
         assertTrue(new String(Files.readAllBytes(f.toPath()), "UTF-8").contains("simple-pool-ok"));
+    }
+
+    @Test
+    public void 取消解压会清掉当前半成品和新建目录() throws Exception {
+        File tmp = Files.createTempDirectory("lvxia-cancel-src").toFile();
+        File zip = new File(tmp, "sample.zip");
+        try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(zip))) {
+            byte[] data = new byte[200000];
+            new Random(1).nextBytes(data);
+            for (String n : new String[]{"one.bin", "two.bin"}) {
+                z.putNextEntry(new ZipEntry("sub/" + n));
+                z.write(data);
+                z.closeEntry();
+            }
+        }
+        final boolean[] cancel = {false};
+        final int[] chunks = {0};
+        ArchiveEngine.Cb cb = new Cb() {
+            @Override public void onFileProgress(long d, long size) {
+                if (++chunks[0] >= 3) cancel[0] = true;
+            }
+            @Override public boolean isCancelled() { return cancel[0]; }
+        };
+        File base = Files.createTempDirectory("lvxia-cancel-out").toFile();
+        ArchiveEngine.DeepResult dr = ArchiveEngine.extractDeepAuto(
+                RuntimeEnvironment.getApplication(), zip.getAbsolutePath(), "sample.zip",
+                base, Collections.emptyList(), 1, cb, 2);
+        assertEquals("取消后应返回已取消：" + dr.message, ArchiveEngine.ERR_CANCELLED, dr.code);
+        assertFalse("取消后本次新建的输出文件夹应被删掉", new File(base, "sample").exists());
+    }
+
+    @Test
+    public void 取消解压不会删掉输出目录里原有的文件() throws Exception {
+        File tmp = Files.createTempDirectory("lvxia-cancel-src2").toFile();
+        File zip = new File(tmp, "sample.zip");
+        try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(zip))) {
+            byte[] data = new byte[200000];
+            new Random(2).nextBytes(data);
+            z.putNextEntry(new ZipEntry("new.bin"));
+            z.write(data);
+            z.closeEntry();
+        }
+        final boolean[] cancel = {false};
+        final int[] chunks = {0};
+        ArchiveEngine.Cb cb = new Cb() {
+            @Override public void onFileProgress(long d, long size) {
+                if (++chunks[0] >= 3) cancel[0] = true;
+            }
+            @Override public boolean isCancelled() { return cancel[0]; }
+        };
+        File base = Files.createTempDirectory("lvxia-cancel-out2").toFile();
+        File keep = new File(base, "keep.txt");
+        Files.write(keep.toPath(), "keep".getBytes("UTF-8"));
+        ArchiveEngine.DeepResult dr = ArchiveEngine.extractDeepAuto(
+                RuntimeEnvironment.getApplication(), zip.getAbsolutePath(), "sample.zip",
+                base, Collections.emptyList(), 1, cb, 1);
+        assertEquals(ArchiveEngine.ERR_CANCELLED, dr.code);
+        assertTrue("原有的 keep.txt 应保留", keep.isFile());
+        File[] kids = base.listFiles();
+        assertEquals(1, kids == null ? 0 : kids.length);
+        assertEquals("keep.txt", kids[0].getName());
+    }
+
+    @Test
+    public void 取消7z解压会删掉已经写出的半成品() throws Exception {
+        File src = sample("plain.7z");
+        File out = Files.createTempDirectory("lvxia-cancel-7z").toFile();
+        final boolean[] cancel = {false};
+        final int[] chunks = {0};
+        ArchiveEngine.Cb cb = new Cb() {
+            @Override public void onFileProgress(long d, long size) {
+                if (++chunks[0] >= 2) cancel[0] = true;
+            }
+            @Override public boolean isCancelled() { return cancel[0]; }
+        };
+        JavaSevenZ.Result r = JavaSevenZ.extract(src.getAbsolutePath(), out,
+                Collections.emptyList(), cb);
+        assertEquals(JavaSevenZ.CANCELLED, r.code);
+        File[] kids = out.listFiles();
+        assertTrue("取消后不应留下半成品", kids == null || kids.length == 0);
     }
 
     @Test

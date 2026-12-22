@@ -60,15 +60,25 @@ final class TarGzEngine {
                     if (cb != null) cb.onEntry(safe, size);
 
                     long wrote = 0;
+                    boolean stop = false;
                     try (OutputStream out = new FileOutputStream(target)) {
                         byte[] buf = new byte[8192];
                         int n;
                         while ((n = tar.read(buf)) > 0) {
+                            if (cb != null && cb.isCancelled()) { stop = true; break; }
                             out.write(buf, 0, n);
                             wrote += n;
                             if (cb != null) cb.onFileProgress(wrote, size);
                         }
+                        if (!stop && cb != null && cb.isCancelled()) stop = true;
                         out.flush();
+                    }
+                    if (stop) {
+                        Util.deleteQuiet(target);
+                        for (File f : written) Util.deleteQuiet(f);
+                        r.code = ArchiveEngine.ERR_CANCELLED;
+                        r.message = "已取消";
+                        return r;
                     }
                     if (size > 0 && wrote == 0) {
                         throw new IOException("数据没能写出来：" + safe);

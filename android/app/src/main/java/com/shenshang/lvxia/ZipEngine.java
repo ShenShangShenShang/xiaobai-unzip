@@ -78,17 +78,27 @@ final class ZipEngine {
                         parent.mkdirs();
                     if (cb != null) cb.onEntry(safe, e.getSize());
 
-                    long wrote;
+                    long wrote = 0;
+                    boolean stop = false;
                     try (InputStream in = zf.getInputStream(e);
                          OutputStream out = new FileOutputStream(target)) {
                         byte[] buf = new byte[8192];
                         int n;
                         while ((n = in.read(buf)) > 0) {
+                            if (cb != null && cb.isCancelled()) { stop = true; break; }
                             out.write(buf, 0, n);
                             if (cb != null) cb.onFileProgress(n, e.getSize());
                         }
+                        if (!stop && cb != null && cb.isCancelled()) stop = true;
                         out.flush();
                         wrote = target.length();
+                    }
+                    if (stop) {
+                        Util.deleteQuiet(target);
+                        for (File f : written) Util.deleteQuiet(f);
+                        r.code = ArchiveEngine.ERR_CANCELLED;
+                        r.message = "已取消";
+                        return r;
                     }
                     if (e.getSize() > 0 && wrote == 0) {
                         throw new IOException("数据没能写出来：" + safe);
@@ -163,17 +173,27 @@ final class ZipEngine {
                         parent.mkdirs();
                     if (cb != null) cb.onEntry(safe, h.getUncompressedSize());
 
-                    long wrote;
+                    long wrote = 0;
+                    boolean stop = false;
                     try (InputStream in = zf.getInputStream(h);
                          OutputStream out = new FileOutputStream(target)) {
                         byte[] buf = new byte[8192];
                         int n;
                         while ((n = in.read(buf)) > 0) {
+                            if (cb != null && cb.isCancelled()) { stop = true; break; }
                             out.write(buf, 0, n);
                             if (cb != null) cb.onFileProgress(n, h.getUncompressedSize());
                         }
+                        if (!stop && cb != null && cb.isCancelled()) stop = true;
                         out.flush();
                         wrote = target.length();
+                    }
+                    if (stop) {
+                        Util.deleteQuiet(target);
+                        for (File f : written) Util.deleteQuiet(f);
+                        r.code = ArchiveEngine.ERR_CANCELLED;
+                        r.message = "已取消";
+                        return r;
                     }
                     written.add(target);
                     r.files++;

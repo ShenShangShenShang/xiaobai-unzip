@@ -1557,6 +1557,8 @@ public class MainActivity extends Activity {
             };
 
             CompressEngine.Result fin = CompressEngine.compress(MainActivity.this, o, items, cb);
+            List<File> made = new ArrayList<>();
+            if (fin.outFiles != null) made.addAll(fin.outFiles);
             // 嵌套压缩：把压好的包再套一层，中间层压完就删，只留最外层
             for (int L = 2; L <= layers && fin.code == CompressEngine.OK && !cancelled; L++) {
                 if (fin.outFiles.isEmpty()) break;
@@ -1577,7 +1579,18 @@ public class MainActivity extends Activity {
                 CompressEngine.Result r2 = CompressEngine.compress(MainActivity.this, o2, one, cb);
                 if (r2.code != CompressEngine.OK) { fin = r2; break; }
                 src.delete();
+                made.remove(src);
+                made.addAll(r2.outFiles);
                 fin = r2;
+            }
+            // 点取消时把这次嵌套压缩前面几层已经生成的中间/最终包全部删掉
+            if (cancelled && fin.code == CompressEngine.OK) {
+                fin.code = CompressEngine.ERR_CANCELLED;
+                fin.message = "已取消";
+            }
+            if (fin.code == CompressEngine.ERR_CANCELLED) {
+                for (File f : made) Util.deleteQuiet(f);
+                fin.outFiles.clear();
             }
 
             StringBuilder extra = new StringBuilder();

@@ -60,11 +60,12 @@ public final class JavaSevenZ {
                 r.matchedPassword = pwd == null ? "" : pwd;
                 return r;
             } catch (CancelC ignored) {
+                cleanup(written, outDir);
                 r.code = CANCELLED;
                 r.message = "已取消";
                 return r;
             } catch (Throwable t) {
-                cleanup(written);
+                cleanup(written, outDir);
                 lastMsg = t.getMessage() == null ? t.toString() : t.getMessage();
                 if (pwd == null) {
                     if (isUnsupported(lastMsg)) {
@@ -170,12 +171,17 @@ public final class JavaSevenZ {
         return m.contains("unsupported") || m.contains("not implemented") || m.contains("no decoder");
     }
 
-    private static void cleanup(List<File> written) {
+    private static void cleanup(List<File> written, File outDir) {
+        String stop = null;
+        try { stop = outDir == null ? null : outDir.getCanonicalPath(); } catch (IOException ignored) { }
         for (File f : written) {
             //noinspection ResultOfMethodCallIgnored
             f.delete();
             File p = f.getParentFile();
             while (p != null) {
+                String pp = null;
+                try { pp = p.getCanonicalPath(); } catch (IOException ignored) { }
+                if (stop != null && stop.equals(pp)) break;
                 String[] kids = p.list();
                 if (kids == null || kids.length > 0) break;
                 //noinspection ResultOfMethodCallIgnored
