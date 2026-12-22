@@ -405,15 +405,7 @@ public class MainActivity extends Activity {
         btnPause.setOnClickListener(v -> togglePause());
         btnPause.setVisibility(View.GONE);
         btnCancel = UiKit.smallButton(this, "取消");
-        btnCancel.setOnClickListener(v -> {
-            paused = false;
-            resumeActiveProcess();
-            synchronized (pauseLock) { pauseLock.notifyAll(); }
-            cancelled = true;
-            btnPause.setText("暂停");
-            releasePasswordWait();
-            appendLog("正在取消…");
-        });
+        btnCancel.setOnClickListener(v -> confirmCancelTask());
         LinearLayout cancelRow = new LinearLayout(this);
         cancelRow.setGravity(Gravity.END);
         cancelRow.setPadding(0, UiKit.dp(this, 10), 0, 0);
@@ -1361,6 +1353,29 @@ public class MainActivity extends Activity {
             btnPause.setText("暂停");
             appendLog("继续…");
         }
+    }
+
+    private void confirmCancelTask() {
+        if (worker == null || !worker.isAlive() || cancelled) return;
+        new AlertDialog.Builder(this)
+                .setTitle("确认取消")
+                .setMessage("确定要取消当前任务吗？\n\n"
+                        + "取消后会停止解压 / 压缩，并清理这次已经解出或压出的文件、半成品和本次新建的目录；\n"
+                        + "输出目录里原本就有的文件不会动。")
+                .setPositiveButton("取消任务", (d, w) -> doCancelTask())
+                .setNegativeButton("继续任务", null)
+                .show();
+    }
+
+    private void doCancelTask() {
+        if (worker == null || !worker.isAlive() || cancelled) return;
+        paused = false;
+        resumeActiveProcess();
+        synchronized (pauseLock) { pauseLock.notifyAll(); }
+        cancelled = true;
+        btnPause.setText("暂停");
+        releasePasswordWait();
+        appendLog("正在取消…");
     }
 
     /** Java 引擎在循环里调用 Cb.isCancelled()，顺便在这里阻塞实现暂停。 */

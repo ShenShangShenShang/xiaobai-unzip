@@ -49,10 +49,11 @@ except Exception:
     pystray = None
     PILImage = None
     HAS_TRAY = False
-from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, Entry,
+from core import (SevenZip, PasswordBook, LEVELS, OK, ERR_PASSWORD, ERR_CANCELLED, Entry,
                   find_archives_in, out_dir_for, delete_with_volumes,
                   scan_password_hints, first_volume, split_volume, simple_passwords,
-                  cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since, PAUSE)
+                  cleanup_temps, cleanup_stale_temps, temp_mark, cleanup_temps_since, PAUSE,
+                  TaskCancelled, remove_compress_outputs)
 from treeutil import build_tree_rows, collect_extract_items, default_out_dir, suggest_out_file, human_size
 
 # 进阶版才带壁纸包解析（Wallpaper Engine 的 scene.pkg）；精简版不导入
@@ -385,6 +386,12 @@ class App:
         # 批量解压队列（一次拖/选多个包时用）
         self.batch = []
 
+        # 当前任务取消清理用：开始时记下输出目录原有内容
+        self._task_dirs = []
+        self._task_files = []
+        self._task_archives = []
+        self._cancel_requested = False
+
         self.msg_q = queue.Queue()
         # 托盘 / 常驻后台
         self._tray = None
@@ -675,10 +682,16 @@ class App:
         self.btn_part = self._rb(acts, "解压选中", self.do_extract,
                                  height=40, width=296, font_size=12, bold=True)
         self.btn_part.pack(fill="x", pady=(9, 0))
-        self.btn_pause_unzip = self._rb(acts, "暂停", self.toggle_pause,
-                                        height=34, width=296, font_size=11)
-        self.btn_pause_unzip.pack(fill="x", pady=(9, 0))
+        ctl = ttk.Frame(acts)
+        ctl.pack(fill="x", pady=(9, 0))
+        self.btn_pause_unzip = self._rb(ctl, "暂停", self.toggle_pause,
+                                        height=34, width=140, font_size=11)
+        self.btn_pause_unzip.pack(side="left")
         self.btn_pause_unzip.configure(state="disabled")
+        self.btn_cancel_unzip = self._rb(ctl, "取消", self.cancel_task,
+                                         height=34, width=140, font_size=11)
+        self.btn_cancel_unzip.pack(side="right")
+        self.btn_cancel_unzip.configure(state="disabled")
 
         # 右列：列表顶边与左列按钮齐平，状态行压到列表下方
         right = ttk.Frame(body)
@@ -849,10 +862,16 @@ class App:
         self.btn_zip = self._rb(acts, "开始压缩", self.do_compress, "primary",
                                 height=48, width=296, font_size=13, bold=True)
         self.btn_zip.pack(fill="x")
-        self.btn_pause_zip = self._rb(acts, "暂停", self.toggle_pause,
-                                      height=34, width=296, font_size=11)
-        self.btn_pause_zip.pack(fill="x", pady=(9, 0))
+        ctl = ttk.Frame(acts)
+        ctl.pack(fill="x", pady=(9, 0))
+        self.btn_pause_zip = self._rb(ctl, "暂停", self.toggle_pause,
+                                      height=34, width=140, font_size=11)
+        self.btn_pause_zip.pack(side="left")
         self.btn_pause_zip.configure(state="disabled")
+        self.btn_cancel_zip = self._rb(ctl, "取消", self.cancel_task,
+                                       height=34, width=140, font_size=11)
+        self.btn_cancel_zip.pack(side="right")
+        self.btn_cancel_zip.configure(state="disabled")
 
         # 右列：待压缩列表
         right = ttk.Frame(body)
@@ -1179,7 +1198,7 @@ class App:
                     pass
 
     def toggle_pause(self):
-        if not getattr(self, "_busy", False):
+        if not getattr(self, "_busy", False) or getattr(self, "_cancel_requested", False):
             return
         if PAUSE.is_paused():
             PAUSE.resume()
@@ -1189,8 +1208,146 @@ class App:
             self.log("已暂停，点「继续」恢复。")
         self._sync_pause_buttons()
 
-    def busy(self, on: bool):
+    def cancel_task(self):
+        """取消按钮：先确认，确认后停掉任务并清理这次产生的输出。"""
+        if not getattr(self, "_busy", False) or getattr(self, "_cancel_requested", False):
+            return
+        if not messagebox.askyesno(
+                "确认取消",
+                "确定要取消当前任务吗？\n\n"
+                "取消后会停止解压 / 压缩，并清理这次已经解出或压出的文件、"
+                "半成品和本次新建的目录；\n"
+                "输出目录里原本就有的文件不会动。"):
+            return
+        self._cancel_requested = True
+        PAUSE.cancel()
+        self.log("正在取消任务，停止引擎并清理这次产生的文件…")
+        for name in ("btn_cancel_unzip", "btn_cancel_zip",
+                     "btn_pause_unzip", "btn_pause_zip"):
+            w = getattr(self, name, None)
+            if w is not None:
+                try:
+                    w.configure(state="disabled")
+                except Exception:
+                    pass
+
+    def _task_begin(self):
+        self._task_dirs = []
+        self._task_files = []
+        self._task_archives = []
+        self._cancel_requested = False
+
+    def _track_out_dir(self, out):
+        """任务开始前记住输出目录原有的顶层条目；取消时只删本次新增的。"""
+        out = os.path.abspath(out)
+        for rec in getattr(self, "_task_dirs", []):
+            if rec["dir"] == out:
+                return
+        existed = os.path.isdir(out)
+        try:
+            before = set(os.listdir(out)) if existed else set()
+        except Exception:
+            before = None
+        self._task_dirs.append({"dir": out, "before": before, "existed": existed})
+
+    def _track_task_file(self, path):
+        p = os.path.abspath(path)
+        if p not in self._task_files:
+            self._task_files.append(p)
+
+    def _track_compress_out(self, out):
+        p = os.path.abspath(out)
+        if p not in self._task_archives:
+            self._task_archives.append(p)
+
+    def _cleanup_task_outputs(self):
+        """取消后全清本次任务产生的文件、半成品、新建目录；保留原有文件。"""
+        removed = 0
+        for p in list(getattr(self, "_task_archives", [])):
+            d = os.path.dirname(p)
+            base = os.path.basename(p)
+            try:
+                names = os.listdir(d)
+            except Exception:
+                names = []
+            for n in names:
+                if n == base or (n.startswith(base + ".") and n[len(base) + 1:].isdigit()):
+                    fp = os.path.join(d, n)
+                    try:
+                        if os.path.isfile(fp):
+                            os.remove(fp)
+                            removed += 1
+                    except Exception:
+                        pass
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed += 1
+            except Exception:
+                pass
+        self._task_archives = []
+        for p in list(getattr(self, "_task_files", [])):
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed += 1
+            except Exception:
+                pass
+        self._task_files = []
+        for rec in reversed(getattr(self, "_task_dirs", [])):
+            out, before, existed = rec["dir"], rec["before"], rec["existed"]
+            if before is None:
+                continue
+            try:
+                names = os.listdir(out)
+            except Exception:
+                continue
+            for name in names:
+                if name in before:
+                    continue
+                p = os.path.join(out, name)
+                try:
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        shutil.rmtree(p)
+                    else:
+                        os.remove(p)
+                    removed += 1
+                except Exception:
+                    pass
+            if not existed:
+                try:
+                    if os.path.isdir(out) and not os.listdir(out):
+                        os.rmdir(out)
+                except Exception:
+                    pass
+        self._task_dirs = []
+        return removed
+
+    def _finish_cancelled(self, kind):
+        removed = self._cleanup_task_outputs()
+        self.log(f"{kind}已取消：已清理这次任务产生的文件"
+                 + (f"（{removed} 项）" if removed else "") + "。")
+
+        def done():
+            self.busy(False)
+            try:
+                self._push_progress("cur", 0, "已取消")
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "已取消",
+                f"已取消本次{kind}，这次已经产生或写到一半的文件、新建目录都清理掉了。\n"
+                "输出目录里原本就有的文件没有动。")
+        self.msg_q.put(done)
+
+    def busy(self, on):
         st = "disabled" if on else "normal"
+        if on:
+            PAUSE.begin_task()
+            self._task_begin()
+        else:
+            PAUSE.clear_cancel()
+        self._busy = bool(on)
 
         def _do():
             self._busy = bool(on)
@@ -1201,12 +1358,20 @@ class App:
                         w.configure(state=st)
                     except Exception:
                         pass
-            PAUSE.resume()
+            if not on:
+                PAUSE.resume()
             for name in ("btn_pause_unzip", "btn_pause_zip"):
                 w = getattr(self, name, None)
                 if w is not None:
                     try:
                         w.configure(state="normal" if on else "disabled", text="暂停")
+                    except Exception:
+                        pass
+            for name in ("btn_cancel_unzip", "btn_cancel_zip"):
+                w = getattr(self, name, None)
+                if w is not None:
+                    try:
+                        w.configure(state="normal" if on else "disabled")
                     except Exception:
                         pass
             if not on:
@@ -1344,7 +1509,11 @@ class App:
         seg = 100.0 / max(1, n)
         ok_n = 0
         fails = []
+        cancelled = False
         for i, p in enumerate(paths):
+            if PAUSE.is_cancelled():
+                cancelled = True
+                break
             self._last_pwd_reason = ""
             self._last_extract_error = ""
             mark = temp_mark()          # 每个包自己一段中间文件，解完就清
@@ -1353,12 +1522,18 @@ class App:
             self.log(f"[{i + 1}/{n}] {os.path.basename(p)}")
             try:
                 res = self.sz.smart_open(p, self._candidate_passwords())
+                if PAUSE.is_cancelled():
+                    raise TaskCancelled()
                 if res["code"] == ERR_PASSWORD:
                     pwd = self._ask_pwd_loop(p)
+                    if PAUSE.is_cancelled():
+                        raise TaskCancelled()
                     if pwd is None:
                         fails.append((p, self._last_pwd_reason or "没提供密码"))
                         continue
                     res = self.sz.smart_open(p, [pwd])
+                    if PAUSE.is_cancelled():
+                        raise TaskCancelled()
                 if res["code"] != OK:
                     first = (res["message"] or "解不开").splitlines()[0][:40]
                     fails.append((p, first))
@@ -1368,16 +1543,28 @@ class App:
                 got = self._run_deep_extract(out, None, res["archive_used"],
                                              res["matched_password"] or "", show_done=False,
                                              base=i * seg, span=seg)
+                if PAUSE.is_cancelled():
+                    raise TaskCancelled()
                 if got:
                     ok_n += 1
                 else:
                     fails.append((p, self._last_extract_error or "解压失败"))
+            except TaskCancelled:
+                cancelled = True
+                break
             except Exception:
+                if PAUSE.is_cancelled():
+                    cancelled = True
+                    break
                 import traceback
                 self.log("   这个包解压时出错了：\n" + traceback.format_exc())
                 fails.append((p, "解压时出错"))
             finally:
                 cleanup_temps_since(mark)
+
+        if cancelled:
+            self._finish_cancelled("批量解压")
+            return
 
         self._push_progress("total", 100, "完成")
         self._push_progress("cur", 100, "完成")
@@ -1739,41 +1926,56 @@ class App:
     def _extract_worker(self, out, items, archive_used, password):
         """解压线程入口：一路递归解到底。收工时把这次任务产生的中间文件清干净。"""
         mark = temp_mark()
+        cancelled = False
         try:
+            PAUSE.check_cancelled()
             # 浏览时剥出来的内层包可能已经被清掉了（比如上次任务收尾），重新剥一次
             if not archive_used or not os.path.isfile(archive_used):
                 res = self.sz.smart_open(self.archive, self._candidate_passwords(), dest=out)
+                if PAUSE.is_cancelled():
+                    raise TaskCancelled()
                 if res["code"] == OK and res["archive_used"]:
                     archive_used = res["archive_used"]
                     self.archive_used = archive_used
                     self.password = res["matched_password"] or self.password
             self._run_deep_extract(out, items, archive_used, password)
+        except TaskCancelled:
+            cancelled = True
         except Exception:
-            import traceback
-            tb = traceback.format_exc()
-            self.log("递归解压途中出错了：\n" + tb)
+            if PAUSE.is_cancelled():
+                cancelled = True
+            else:
+                import traceback
+                tb = traceback.format_exc()
+                self.log("递归解压途中出错了：\n" + tb)
 
-            def done_err():
-                self.busy(False)
-                messagebox.showwarning("解压失败", tb.splitlines()[-1])
-            self.msg_q.put(done_err)
+                def done_err():
+                    self.busy(False)
+                    messagebox.showwarning("解压失败", tb.splitlines()[-1])
+                self.msg_q.put(done_err)
         finally:
             cleanup_temps_since(mark)
+        if cancelled:
+            self._finish_cancelled("解压")
 
     def _run_deep_extract(self, out, items, archive_used, password, show_done=True,
                           base=0.0, span=100.0):
         """逐层解开：每解完一层就扫产物，还有压缩包就继续解，中间包解完就删。
+        可取消。
         最多 5 层，防止无限套娃。返回 True 表示这一包成功。"""
+        PAUSE.check_cancelled()
         out = os.path.abspath(out)
         # 兜底：万一「解压到」指向的是个文件（比如手填成原包本身），退回它的上级目录
         if os.path.exists(out) and not os.path.isdir(out):
             parent = os.path.dirname(out)
             self.log(f"「解压到」指向的是文件，自动改用它的所在目录：{parent}")
             out = parent
+        self._track_out_dir(out)
         try:
             os.makedirs(out, exist_ok=True)
         except FileExistsError:
             out = out + "_解压"
+            self._track_out_dir(out)
             os.makedirs(out, exist_ok=True)
 
         layer = 1
@@ -1794,6 +1996,7 @@ class App:
         self._push_depth(1, 1, "开始")
 
         while cur and layer <= self.MAX_DEPTH:
+            PAUSE.check_cancelled()
             self._push_depth(layer, discovered)
             if layer > 1:
                 self.log(f"— 第 {layer} 层：发现 {len(cur)} 个嵌套压缩包，继续解 —")
@@ -1804,6 +2007,7 @@ class App:
             n_arc = max(1, len(cur))
             nxt = []
             for i_arc, arc in enumerate(cur):
+                PAUSE.check_cancelled()
                 if arc in processed:
                     continue
                 processed.add(arc)
@@ -1813,6 +2017,8 @@ class App:
                                               base=l_base + l_span * i_arc / n_arc,
                                               span=l_span / n_arc)
                 ok, pwd = self._extract_one_layer(arc, dst, items if layer == 1 else None, dual)
+                if PAUSE.is_cancelled():
+                    raise TaskCancelled()
                 if not ok:
                     if show_done:
                         self.msg_q.put(lambda: self.busy(False))
@@ -1822,6 +2028,7 @@ class App:
                     self.password = pwd
                     self.msg_q.put(self._refresh_pwd_tree_safe)
                 if layer >= 2:
+                    PAUSE.check_cancelled()
                     n = delete_with_volumes(arc)
                     self.log(f"   ↳ 已清掉中间包 {os.path.basename(arc)}（连同分卷共 {n} 个文件）")
                 # 只嗅探这一层真正产出的文件：条目清单直接映射成路径，
@@ -1854,6 +2061,7 @@ class App:
         self._push_depth(min(layer - 1, discovered), discovered, "完成")
 
         # ---- 校验 + 按需删除原包 ----
+        PAUSE.check_cancelled()
         verify_note = ""
         verified_ok = None
         if self.verify_unzip_var.get() and not (wepkg is not None and wepkg.is_pkg(archive_used)):
@@ -1862,10 +2070,12 @@ class App:
 
             def vprog(n, name):
                 # 校验时不要把进度条打回 0，保持在满格，只换文字
+                PAUSE.check_cancelled()
                 self._push_progress("cur", 100, f"校验 {n} 个：{name[:18]}")
 
             vok, vmsg = self.sz.verify_extracted(archive_used, out, items,
                                                  self.password or password or "", progress=vprog)
+            PAUSE.check_cancelled()
             verified_ok = vok
             verify_note = "\n\n【校验通过】" + vmsg if vok else "\n\n【校验失败】" + vmsg
             self.log(("校验通过：" if vok else "校验失败：") + vmsg)
@@ -1873,6 +2083,7 @@ class App:
 
         del_note = ""
         if verified_ok and self.del_after_unzip_var.get():
+            PAUSE.check_cancelled()
             try:
                 n = delete_with_volumes(archive_used)
                 del_note = f"\n\n已删除原压缩包（含分卷 {n} 个文件）"
@@ -1883,6 +2094,10 @@ class App:
         elif self.del_after_unzip_var.get() and verified_ok is False:
             del_note = "\n\n校验未通过，原压缩包已保留"
             self.log("校验未通过，已跳过删除")
+
+        if not (verified_ok and self.del_after_unzip_var.get()):
+            # 没有进入「删除原包」这一步时，收尾前再响应一次取消
+            PAUSE.check_cancelled()
 
         def done_ok():
             self.busy(False)
@@ -1896,6 +2111,7 @@ class App:
     def _extract_pkg_one(self, archive, dst, items, progress=None):
         """壁纸包解析：wepkg 自己解 .tex，不需要密码，也不会有嵌套包"""
         def cb(n, name=""):
+            PAUSE.check_cancelled()
             if progress:
                 try:
                     progress(n, 0, name or "")
@@ -1909,6 +2125,7 @@ class App:
             self._last_extract_error = f"壁纸包解析出错：{e}"
             self.log(f"   壁纸包解包出错：{e}")
             return False, None
+        PAUSE.check_cancelled()
         made = stats.get("files", 0)
         self.log(f"   壁纸包 {os.path.basename(archive)}：解出 {made} 个文件"
                  f"（png {stats.get('png', 0)} / jpg {stats.get('jpg', 0)}）")
@@ -1953,13 +2170,16 @@ class App:
 
     def _extract_one_layer(self, archive, dst, items, progress=None):
         """解一层。密码本没命中就弹框问用户，输对了自动存进密码本。返回 (成功?, 密码)"""
+        PAUSE.check_cancelled()
         self._last_pwd_reason = ""
         self._last_extract_error = ""
+        self._track_out_dir(dst)
         try:
             os.makedirs(dst, exist_ok=True)
         except FileExistsError:
             # 目标位置被一个同名普通文件占了（exist_ok 挡不住这种情况）
             dst = dst + "_解压"
+            self._track_out_dir(dst)
             os.makedirs(dst, exist_ok=True)
         # 壁纸包（scene.pkg）不走 7z，交给 wepkg 自己解
         if wepkg is not None and wepkg.is_pkg(archive):
@@ -2000,6 +2220,8 @@ class App:
 
         code, pwd, msg = self.sz.extract_with_passwords(
             archive, dst, cands, items, on_7z, on_try=self._pwd_try_logger(len(cands)))
+        if PAUSE.is_cancelled() or code == ERR_CANCELLED:
+            raise TaskCancelled()
         pwd_counted = False
 
         if code == ERR_PASSWORD:
@@ -2007,6 +2229,8 @@ class App:
                    f"请输入这个压缩包的密码（输对会自动存进密码本）：\n\n"
                    f"{os.path.basename(archive)}")
             newpwd = self._ask_pwd_from_worker(tip)
+            if PAUSE.is_cancelled():
+                raise TaskCancelled()
             if newpwd is None:
                 self._last_pwd_reason = "没有输入密码"
                 self._last_extract_error = "没有输入密码"
@@ -2020,6 +2244,8 @@ class App:
                 return False, None
             self.log(f"用输入的密码尝试解 {os.path.basename(archive)} …")
             code, msg = self.sz.extract(archive, dst, newpwd, items, on_7z)
+            if PAUSE.is_cancelled() or code == ERR_CANCELLED:
+                raise TaskCancelled()
             if code == OK:
                 pwd = newpwd
                 existed = self._remember_password(newpwd)
@@ -2357,9 +2583,13 @@ endlocal
         base = split_volume(os.path.basename(archive))
         sum_name = (base[0] if base else os.path.splitext(os.path.basename(archive))[0]) + ".sha256"
         sum_path = os.path.join(d, sum_name)
+        PAUSE.check_cancelled()
         try:
+            self._track_task_file(sum_path)
             with open(sum_path, "w", encoding="utf-8", newline="\n") as f:
                 f.write("\n".join(lines) + "\n")
+        except TaskCancelled:
+            raise
         except Exception as e:
             self.log(f"校验文件写不出来：{e}")
             return ""
@@ -2369,6 +2599,7 @@ endlocal
             if not os.path.exists(bat_path):
                 with open(bat_path, "w", encoding="gbk", errors="replace", newline="\r\n") as f:
                     f.write(self.DRAG_VERIFY_BAT)
+                self._track_task_file(bat_path)
         except Exception as e:
             self.log(f"校验脚本写不出来：{e}")
 
@@ -2377,66 +2608,97 @@ endlocal
 
     def _compress_worker(self, srcs, out, lv, vol, pwd, threads, fmt, layers=1):
         cb = self._mk_progress("zip")
-        code, msg = self.sz.compress(srcs, out, lv, vol, pwd, threads, fmt, progress=cb)
-
-        # 嵌套：把压好的包整体再套一层，中间层压完就删，只留最外层
-        if code == OK and layers > 1:
-            stem, ext = os.path.splitext(out)
-            cur, ok = out, True
-            for i in range(2, layers + 1):
-                outer = f"{stem}_层{i}{ext}"
-                self._push_progress("zip", 0, f"套第 {i} 层")
-                self.log(f"嵌套压缩：第 {i} 层 → {os.path.basename(outer)}")
-                c2, m2 = self.sz.compress([cur], outer, lv, "不分卷", pwd, threads, fmt,
-                                          progress=cb)
-                if c2 != OK:
-                    code, msg, ok = c2, m2, False
-                    break
-                try:
-                    os.remove(cur)
-                except Exception:
-                    pass
-                cur = outer
-            if ok:
-                out = cur
+        code, msg = ERR_CANCELLED, ""
+        cancelled = False
         verify_note = ""
         verified_ok = None
-        if code == OK and self.verify_zip_var.get():
-            self._push_progress("zip", 100, "校验中")
-            self.log("开始校验压缩包：重算 CRC…" + ("（分卷需要全部就位）" if vol != "不分卷" else ""))
-            tcode, terr = self.sz.test(out, pwd)
-            verified_ok = (tcode == OK)
-            verify_note = "\n\n【校验通过】压缩包完整，可正常解压" if verified_ok \
-                else "\n\n【校验失败】" + (terr or "")[-300:]
-            self.log(("压缩包校验通过" if verified_ok else "压缩包校验失败：" + (terr or "")[-300:]))
-
         sum_note = ""
-        if code == OK and getattr(self, "mk_sum_var", None) is not None and self.mk_sum_var.get():
-            self._push_progress("zip", 100, "生成校验文件")
-            sum_note = self._write_checksum_files(out)
-
         del_note = ""
-        if code == OK and verified_ok and self.del_after_zip_var.get():
-            gone = 0
-            failed = []
-            for s in srcs:
-                try:
-                    if os.path.isdir(s):
-                        shutil.rmtree(s)
-                    else:
-                        os.remove(s)
-                    gone += 1
-                except Exception as e:
-                    failed.append(f"{s}: {e}")
-            del_note = f"\n\n已删除源文件 {gone} 个"
-            if failed:
-                del_note += f"，{len(failed)} 个删不掉：\n" + "\n".join(failed[:5])
-            self.log(f"校验通过，已删除源文件 {gone} 个" + (f"，失败 {len(failed)} 个" if failed else ""))
-            if gone:
-                self.msg_q.put(self.clear_src)
-        elif self.del_after_zip_var.get() and verified_ok is False:
-            del_note = "\n\n校验未通过，源文件已保留"
-            self.log("校验未通过，已跳过删除源文件")
+        try:
+            PAUSE.check_cancelled()
+            self._track_compress_out(out)
+            code, msg = self.sz.compress(srcs, out, lv, vol, pwd, threads, fmt, progress=cb)
+            if PAUSE.is_cancelled() or code == ERR_CANCELLED:
+                raise TaskCancelled()
+
+            # 嵌套：把压好的包整体再套一层，中间层压完就删，只留最外层
+            if code == OK and layers > 1:
+                stem, ext = os.path.splitext(out)
+                cur, ok = out, True
+                for i in range(2, layers + 1):
+                    PAUSE.check_cancelled()
+                    outer = f"{stem}_层{i}{ext}"
+                    self._track_compress_out(outer)
+                    self._push_progress("zip", 0, f"套第 {i} 层")
+                    self.log(f"嵌套压缩：第 {i} 层 → {os.path.basename(outer)}")
+                    c2, m2 = self.sz.compress([cur], outer, lv, "不分卷", pwd, threads, fmt,
+                                              progress=cb)
+                    if PAUSE.is_cancelled() or c2 == ERR_CANCELLED:
+                        raise TaskCancelled()
+                    if c2 != OK:
+                        code, msg, ok = c2, m2, False
+                        break
+                    try:
+                        os.remove(cur)
+                    except Exception:
+                        pass
+                    cur = outer
+                if ok:
+                    out = cur
+
+            if code == OK and self.verify_zip_var.get():
+                PAUSE.check_cancelled()
+                self._push_progress("zip", 100, "校验中")
+                self.log("开始校验压缩包：重算 CRC…" + ("（分卷需要全部就位）" if vol != "不分卷" else ""))
+                tcode, terr = self.sz.test(out, pwd)
+                PAUSE.check_cancelled()
+                verified_ok = (tcode == OK)
+                verify_note = "\n\n【校验通过】压缩包完整，可正常解压" if verified_ok \
+                    else "\n\n【校验失败】" + (terr or "")[-300:]
+                self.log(("压缩包校验通过" if verified_ok else "压缩包校验失败：" + (terr or "")[-300:]))
+
+            if code == OK and getattr(self, "mk_sum_var", None) is not None and self.mk_sum_var.get():
+                PAUSE.check_cancelled()
+                self._push_progress("zip", 100, "生成校验文件")
+                sum_note = self._write_checksum_files(out)
+
+            if code == OK and verified_ok and self.del_after_zip_var.get():
+                # 删除源文件是不可逆的最后一步：一旦开始就不再响应取消，避免源没了产物又被清掉
+                PAUSE.check_cancelled()
+                gone = 0
+                failed = []
+                for s in srcs:
+                    try:
+                        if os.path.isdir(s):
+                            shutil.rmtree(s)
+                        else:
+                            os.remove(s)
+                        gone += 1
+                    except Exception as e:
+                        failed.append(f"{s}: {e}")
+                del_note = f"\n\n已删除源文件 {gone} 个"
+                if failed:
+                    del_note += f"，{len(failed)} 个删不掉：\n" + "\n".join(failed[:5])
+                self.log(f"校验通过，已删除源文件 {gone} 个" + (f"，失败 {len(failed)} 个" if failed else ""))
+                if gone:
+                    self.msg_q.put(self.clear_src)
+            elif code == OK and self.del_after_zip_var.get() and verified_ok is False:
+                del_note = "\n\n校验未通过，源文件已保留"
+                self.log("校验未通过，已跳过删除源文件")
+        except TaskCancelled:
+            cancelled = True
+        except Exception:
+            if PAUSE.is_cancelled():
+                cancelled = True
+            else:
+                import traceback
+                tb = traceback.format_exc()
+                self.log("压缩途中出错了：\n" + tb)
+                code, msg = ERR_OTHER, tb
+
+        if cancelled:
+            self._finish_cancelled("压缩")
+            return
 
         if code == OK:
             self.log(f"压缩完成：{out}")
@@ -2689,6 +2951,7 @@ endlocal
         for w in self.root.winfo_children():
             w.destroy()
         for n in ("btn_zip", "btn_all", "btn_part", "btn_compress", "btn_back",
+                  "btn_pause_unzip", "btn_pause_zip", "btn_cancel_unzip", "btn_cancel_zip",
                   "bar_unzip", "bar_zip", "page_unzip", "page_zip", "switch_bar",
                   "page_btns", "_zip_win",
                   "log_text", "src_list", "pwd_tree", "theme_btn", "zip_bar",
@@ -2788,7 +3051,7 @@ endlocal
         ttk.Label(fr, text=f"{plat} · 解压 / 压缩 / 密码本", foreground=self.P["sub"]).pack(anchor="w", pady=(2, 14))
 
         info = [
-            ("版本", "v2.10.3（解压 / 压缩 / 密码本 / 暂停 / 壁纸包）"),
+            ("版本", "v2.10.5（解压 / 压缩 / 密码本 / 暂停 / 取消清理 / 壁纸包）"),
             ("制作者", "神殇"),
             ("反馈与建议", "QQ 群 908745038"),
             ("开源地址", "github.com/ShenShangShenShang/xiaobai-unzip"),

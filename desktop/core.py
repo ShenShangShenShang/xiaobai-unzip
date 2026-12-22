@@ -195,6 +195,31 @@ ERR_HEADER = 7
 ERR_TRUNCATED = 8
 ERR_CORRUPT = 9
 ERR_OTHER = 10
+ERR_CANCELLED = 11
+
+
+class TaskCancelled(BaseException):
+    """用户取消当前任务时抛出。继承 BaseException，避免被兜底的 except Exception 吞掉。"""
+
+
+def remove_compress_outputs(out_file: str):
+    """删掉一个压缩产物和同名的 7z 分卷（out.001 / out.002 …）。"""
+    if not out_file:
+        return
+    d = os.path.dirname(os.path.abspath(out_file)) or "."
+    base = os.path.basename(out_file)
+    try:
+        names = os.listdir(d)
+    except OSError:
+        names = [base]
+    for name in names:
+        if name == base or re.match(r"^" + re.escape(base) + r"\.\d{3}$", name):
+            p = os.path.join(d, name)
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 工具
@@ -234,14 +259,52 @@ def _si():
 
 
 def run_7z(exe: str, args: List[str], timeout: int = 900) -> subprocess.CompletedProcess:
+    """同步调用 7z；支持暂停和取消（取消时杀掉子进程并返回 -9）。"""
     cmd = [exe] + args
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.name == "nt":
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        si = _si()
+        if si is not None:
+            kw["startupinfo"] = si
     try:
-        return subprocess.run(
-            cmd, capture_output=True, startupinfo=_si(),
-            timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        )
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, -9, b"", b"timeout")
+        p = subprocess.Popen(cmd, **kw)
+    except Exception as e:
+        return subprocess.CompletedProcess(cmd, -1, b"", str(e).encode("utf-8", "ignore"))
+    PAUSE.attach(p)
+    try:
+        t0 = time.time()
+        out = err = b""
+        while True:
+            try:
+                out, err = p.communicate(timeout=0.15)
+                break
+            except subprocess.TimeoutExpired:
+                if PAUSE.is_cancelled():
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    try:
+                        out, err = p.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    return subprocess.CompletedProcess(cmd, -9, out or b"",
+                                                       (err or b"") + b"\ncancelled")
+                if time.time() - t0 > timeout:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                    try:
+                        out, err = p.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    return subprocess.CompletedProcess(cmd, -9, out or b"",
+                                                       (err or b"") + b"\ntimeout")
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    finally:
+        PAUSE.detach(p)
 
 
 def locate_entry(seq, got: int):
@@ -352,11 +415,42 @@ class PauseController:
 
     def __init__(self):
         self._paused = threading.Event()
+        self._cancelled = threading.Event()
         self._lock = threading.Lock()
         self._procs = set()
 
     def is_paused(self) -> bool:
         return self._paused.is_set()
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def check_cancelled(self):
+        if self._cancelled.is_set():
+            raise TaskCancelled()
+
+    def begin_task(self):
+        """开始新任务：清掉上一次的取消标记并恢复暂停状态。"""
+        self._cancelled.clear()
+        self._paused.clear()
+
+    def clear_cancel(self):
+        self._cancelled.clear()
+
+    def cancel(self):
+        """取消当前任务：恢复被挂起的子进程并立即杀掉，暂停等待也随之退出。"""
+        self._cancelled.set()
+        self._paused.clear()
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            _set_process_paused(p, False)
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
 
     def pause(self):
         self._paused.set()
@@ -384,7 +478,21 @@ class PauseController:
 
     def wait_if_paused(self):
         while self._paused.is_set():
+            if self._cancelled.is_set():
+                raise TaskCancelled()
             time.sleep(0.05)
+        if self._cancelled.is_set():
+            raise TaskCancelled()
+
+    def nap(self, seconds: float):
+        """可暂停、可取消的等待。"""
+        end = time.time() + max(0.0, seconds)
+        while True:
+            self.wait_if_paused()
+            left = end - time.time()
+            if left <= 0:
+                return
+            time.sleep(min(0.05, left))
 
 
 PAUSE = PauseController()
@@ -433,6 +541,12 @@ def run_7z_stream(exe: str, args: List[str], cb=None, timeout: int = 900):
     timed_out = False
     try:
         while True:
+            if PAUSE.is_cancelled():
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+                break
             if time.time() - t0 > timeout:
                 timed_out = True
                 p.kill()
@@ -462,6 +576,8 @@ def run_7z_stream(exe: str, args: List[str], cb=None, timeout: int = 900):
         PAUSE.detach(p)
 
     err = b"".join(errs).decode("utf-8", "ignore")
+    if PAUSE.is_cancelled():
+        return ERR_CANCELLED, err + "\ncancelled"
     if timed_out:
         return -9, err + "\ntimeout"
     return p.returncode, err
@@ -735,7 +851,9 @@ class SevenZip:
         但同时返回非 0（Headers Error 之类）。只要它确实列出了内容，就当能打开，
         不能因为返回码非 0 把结果整份丢掉。
         """
+        PAUSE.check_cancelled()
         r = run_7z(self.exe, ["l", "-slt", "-sccUTF-8", f"-p{password}", "--", archive])
+        PAUSE.check_cancelled()
         out = r.stdout.decode("utf-8", "ignore")
         err = r.stderr.decode("utf-8", "ignore") + out
         entries = parse_slt(out)
@@ -747,10 +865,12 @@ class SevenZip:
 
     def test(self, archive: str, password: str = "", items=None) -> (int, str):
         """整包（或指定条目）校验，成功判据只看返回码 0。"""
+        PAUSE.check_cancelled()
         args = ["t", "-sccUTF-8", f"-p{password}", "-y", "--", archive]
         if items:
             args += list(items)
         r = run_7z(self.exe, args)
+        PAUSE.check_cancelled()
         err = (r.stderr + b"\n" + r.stdout).decode("utf-8", "ignore")
         if r.returncode == 0:
             return OK, err
@@ -779,6 +899,7 @@ class SevenZip:
         items 为 None 表示整包校验，否则只校验这些条目路径（前缀匹配）。
         返回 (是否全部通过, 汇总文本)。
         """
+        PAUSE.check_cancelled()
         code, ents, err = self.list_entries(archive, password)
         if code != OK or not ents:
             return False, "读不到包内清单，无法校验：" + (err or "")[-160:]
@@ -820,6 +941,7 @@ class SevenZip:
                 return False, ("加密包自检没通过（7z 整包测试报错）：\n"
                                + (tmsg or "")[-300:])
         for e in ents:
+            PAUSE.check_cancelled()
             p = e.path.replace("\\", "/")
             pn = clean_rel(p)
             chosen = in_sel(e)
@@ -886,42 +1008,52 @@ class SevenZip:
         比整包 test 快得多，大文件也不吃亏。
         判据：能读出数据 = 密码对；密码错时 7z 立刻报 Wrong password，一个字节都出不来。
         """
+        PAUSE.check_cancelled()
         args = [self.exe, "x", "-so", "-sccUTF-8", f"-p{password}", "-y", "--", archive, probe]
+        kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if os.name == "nt":
+            kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+            si = _si()
+            if si is not None:
+                kw["startupinfo"] = si
         try:
-            p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 startupinfo=_si(),
-                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            p = subprocess.Popen(args, **kw)
         except Exception:
             return False
-        got = b""
+        PAUSE.attach(p)
         try:
-            got = p.stdout.read(limit)
-        except Exception:
-            pass
-        # 读到数据不一定就是密码对：ZipCrypto 校验位只有 1 字节，撞车时 7z 会吐出
-        # 一小段乱码再报 CRC Failed 退出（返回码 2）。所以要看 7z 自己的结局：
-        #   · 进程已经退出 → 返回码 0 才算命中；
-        #   · 还在吐数据（大文件没吐完，读满 limit）→ 掐断进程，算命中。
-        rc = p.poll()
-        if rc is None and len(got) < limit:
+            got = b""
             try:
-                rc = p.wait(timeout=0.3)
-            except Exception:
-                rc = None
-        if rc is None:
-            try:
-                p.terminate()
+                got = p.stdout.read(limit)
             except Exception:
                 pass
-            try:
-                p.wait(timeout=5)
-            except Exception:
+            PAUSE.check_cancelled()
+            # 读到数据不一定就是密码对：ZipCrypto 校验位只有 1 字节，撞车时 7z 会吐出
+            # 一小段乱码再报 CRC Failed 退出（返回码 2）。所以要看 7z 自己的结局：
+            #   · 进程已经退出 → 返回码 0 才算命中；
+            #   · 还在吐数据（大文件没吐完，读满 limit）→ 掐断进程，算命中。
+            rc = p.poll()
+            if rc is None and len(got) < limit:
                 try:
-                    p.kill()
+                    rc = p.wait(timeout=0.3)
+                except Exception:
+                    rc = None
+            if rc is None:
+                try:
+                    p.terminate()
                 except Exception:
                     pass
-            return len(got) >= limit
-        return rc == 0 and len(got) > 0
+                try:
+                    p.wait(timeout=5)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+                return len(got) >= limit
+            return rc == 0 and len(got) > 0
+        finally:
+            PAUSE.detach(p)
 
     # 打开 / 浏览阶段最多拿前几条候选去验密码；密码本里塞了上千条简单密码后，
     # 剩下的留给「解压」阶段（那里有快速校验，不卡界面）
@@ -980,6 +1112,7 @@ class SevenZip:
 
     def extract(self, archive: str, out_dir: str, password: str = "",
                 items: Optional[List[str]] = None, progress=None) -> (int, str):
+        PAUSE.check_cancelled()
         # 目标路径可能是：不存在 / 是已有目录 / 是个文件 / 所在盘没有 / 没权限
         try:
             os.makedirs(out_dir, exist_ok=True)
@@ -1011,6 +1144,11 @@ class SevenZip:
         if items:
             args += items
         rc, err = run_7z_stream(self.exe, args, cb=progress)
+        if rc == ERR_CANCELLED or PAUSE.is_cancelled():
+            removed = _rollback_partials(out_dir, snap, expected, start_ts)
+            if removed:
+                err = (err or "") + f"\n（已清理 {len(removed)} 个未完成的残留文件）"
+            return ERR_CANCELLED, err
         if rc == 0:
             if progress:
                 try:
@@ -1035,6 +1173,8 @@ class SevenZip:
         on_try(i, total, pwd) 可选，用来给界面报轮询进度（不传密码原文也行）。
         """
         code, msg = self.extract(archive, out_dir, "", items, progress)
+        if code == ERR_CANCELLED:
+            return ERR_CANCELLED, None, msg
         if code != ERR_PASSWORD:
             return code, "", msg
         cands = [p for p in passwords if p]
@@ -1053,15 +1193,19 @@ class SevenZip:
 
         def try_real(pwd: str) -> (int, Optional[str], str):
             """快速校验说命中了才真正解一遍；误报（ZipCrypto 校验位撞了）就继续。"""
+            PAUSE.check_cancelled()
             c2, msg2 = self.extract(archive, out_dir, pwd, items, progress)
             if c2 == OK:
                 return OK, pwd, msg2
+            if c2 == ERR_CANCELLED:
+                return ERR_CANCELLED, None, msg2
             if c2 != ERR_PASSWORD:
                 return c2, None, msg2
             return -1, None, msg2
 
         if zip_check is not None:
             for i, pwd in enumerate(cands):
+                PAUSE.check_cancelled()
                 if on_try is not None:
                     try:
                         on_try(i, len(cands), pwd)
@@ -1076,6 +1220,7 @@ class SevenZip:
 
         def check_cand(p: str) -> (int, str):
             """单条快速校验，返回 (code, err)：OK=密码对，ERR_PASSWORD=不对，其它=包有问题。"""
+            PAUSE.check_cancelled()
             if probe:
                 return (OK if self.verify_password(archive, p, probe) else ERR_PASSWORD), ""
             # 表头加密：列目录都列不出来，只能拿「能不能列出目录」验密码
@@ -1084,6 +1229,9 @@ class SevenZip:
 
         def handle_check(pwd: str, c: int, err: str):
             """处理一条校验结果：通过就真解；误报或不对返回 None 继续下一条。"""
+            PAUSE.check_cancelled()
+            if c == ERR_CANCELLED:
+                return ERR_CANCELLED, None, err
             if c not in (OK, ERR_PASSWORD):
                 return c, None, err
             if c != OK:
@@ -1114,6 +1262,7 @@ class SevenZip:
                 pass    # 线程池出问题就退回下面单线程慢慢试
 
         for i, pwd in enumerate(cands):
+            PAUSE.check_cancelled()
             if on_try is not None:
                 try:
                     on_try(i, len(cands), pwd)
@@ -1131,6 +1280,9 @@ class SevenZip:
         try:
             os.makedirs(outdir, exist_ok=True)
             run_7z(self.exe, ["x", "-y", "-sccUTF-8", f"-o{outdir}", "--", path])
+            PAUSE.check_cancelled()
+        except TaskCancelled:
+            raise
         except Exception:
             return None
         files = []
@@ -1148,6 +1300,7 @@ class SevenZip:
                  volume_key: str = "不分卷", password: str = "",
                  threads: Optional[int] = None, fmt: str = "7z",
                  progress=None) -> (int, str):
+        PAUSE.check_cancelled()
         if os.path.exists(out_file):
             try:
                 os.remove(out_file)
@@ -1164,6 +1317,9 @@ class SevenZip:
         args.append(out_file)
         args += sources
         rc, err = run_7z_stream(self.exe, args, cb=progress)
+        if rc == ERR_CANCELLED or PAUSE.is_cancelled():
+            remove_compress_outputs(out_file)
+            return ERR_CANCELLED, err
         if rc == 0:
             if progress:
                 try:
@@ -1183,12 +1339,14 @@ class SevenZip:
         result = {"code": ERR_NOT_ARCHIVE, "mode": "", "real_format": None,
                   "matched_password": None, "entries": [], "archive_used": archive,
                   "message": "", "shell": None, "encrypted": False}
+        PAUSE.check_cancelled()
         msg = ""
 
         # 1. 递归剥壳：一直剥到出现 zip/7z/rar 为止（最多 5 层）
         shell_chain = []
         inner = archive
         for _ in range(5):
+            PAUSE.check_cancelled()
             if sniff_format(inner):
                 break  # 已经是目标格式了
             # 1a. Python 库可解的外壳：lz4 / zstd / gzip / bzip2 / xz
@@ -1557,6 +1715,7 @@ def find_archives_in(dirpath: str, skip: Optional[set] = None,
     else:
         return found
     for p in cand:
+        PAUSE.check_cancelled()
         ap = os.path.abspath(p)
         if skip and ap in skip:
             continue
