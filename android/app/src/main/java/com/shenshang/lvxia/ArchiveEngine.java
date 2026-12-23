@@ -136,6 +136,13 @@ public final class ArchiveEngine {
         long a = 0;
         try {
             a = Archive.readNew();
+            // 安卓进程默认是 C locale，libarchive 把 UTF-8 文件名转成当前 locale
+            // 会直接报 "Pathname cannot be converted from UTF-8 to current locale."。
+            // 先把归档会话的 locale 字符集固定为 UTF-8，带 UTF-8 标志位的
+            // 中文 ZIP（手机压缩出来的包基本都是）才能在探测和解压时正常读条目。
+            try {
+                Archive.setCharset(a, "UTF-8".getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable ignored) { }
             Archive.readSupportFormatAll(a);
             Archive.readSupportFilterAll(a);
 
@@ -767,8 +774,10 @@ public final class ArchiveEngine {
             res.message = code == ERR_PASSWORD ? "密码都不对" : "没解开";
             if (code == ERR_CANCELLED) {
                 res.message = "已取消";
-                cleanupCancelledOutputs(root, before, rootExisted);
             }
+            // 失败时也清掉本轮新产生的半成品和刚建的空输出目录，
+            // 免得修好问题后重试时被「文件名已存在」挡住。
+            cleanupCancelledOutputs(root, before, rootExisted);
             return res;
         }
         res.layers = 1;

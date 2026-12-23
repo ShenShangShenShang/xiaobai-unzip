@@ -14,8 +14,8 @@ android {
         applicationId "com.shenshang.lvxia"
         minSdk 21
         targetSdk 34
-        versionCode 30
-        versionName "2.10.8"
+        versionCode 31
+        versionName "2.10.9"
     }
 
     signingConfigs {

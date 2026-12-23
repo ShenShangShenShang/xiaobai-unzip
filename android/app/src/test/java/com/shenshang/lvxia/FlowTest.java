@@ -11,7 +11,10 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.Looper;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.TextView;
 
 import org.junit.Test;
@@ -58,6 +61,18 @@ public class FlowTest {
         Field f = o.getClass().getDeclaredField(name);
         f.setAccessible(true);
         return f.get(o);
+    }
+
+    private static EditText findEditText(View v) {
+        if (v instanceof EditText) return (EditText) v;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                EditText e = findEditText(g.getChildAt(i));
+                if (e != null) return e;
+            }
+        }
+        return null;
     }
 
     @org.junit.Before
@@ -154,6 +169,50 @@ public class FlowTest {
         // 结束后才弹失败汇总
         AlertDialog summary = (AlertDialog) ShadowDialog.getLatestDialog();
         assertNotNull("应该弹失败汇总", summary);
+    }
+
+    @Test
+    public void 密码框输入正确密码_点解压后不会被关闭回调清空() throws Exception {
+        MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
+        PasswordBook book = (PasswordBook) field(a, "pwdBook");
+        book.clear();
+        File src = sample("enc.7z");
+
+        Method startQueue = MainActivity.class.getDeclaredMethod("startQueue", java.util.List.class);
+        startQueue.setAccessible(true);
+        startQueue.invoke(a, Collections.singletonList(Uri.fromFile(src)));
+        Thread worker = (Thread) field(a, "worker");
+        assertNotNull("解压线程应该起来", worker);
+        for (int i = 0; i < 100; i++) {
+            ShadowLooper.shadowMainLooper().idle();
+            Object pd = field(a, "passwordDialog");
+            if (pd instanceof AlertDialog && ((AlertDialog) pd).isShowing()) break;
+            Thread.sleep(50);
+        }
+        ShadowLooper.shadowMainLooper().idle();
+
+        AlertDialog dlg = (AlertDialog) field(a, "passwordDialog");
+        assertNotNull("密码本空，应该弹密码框", dlg);
+        EditText input = findEditText(dlg.getWindow().getDecorView());
+        assertNotNull("密码框里应该有输入框", input);
+        input.setText("神殇NB123");
+        Button ok = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
+        assertNotNull("应该有解压按钮", ok);
+        ok.performClick();
+        ShadowLooper.shadowMainLooper().idle();
+
+        worker.join(30_000);
+        assertFalse("输入正确密码后应该继续解压并结束", worker.isAlive());
+        ShadowLooper.shadowMainLooper().idle();
+
+        TextView title = (TextView) field(a, "tvResultTitle");
+        assertEquals("解压完成", title.getText().toString());
+        assertTrue("正确密码应被记住", book.ordered().contains("神殇NB123"));
+
+        File outRoot = new File(android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS), "小白解压");
+        assertTrue("正确密码输入后应该真的解开",
+                new File(outRoot, "enc/src/中文 文件.txt").isFile());
     }
 
     @Test

@@ -219,4 +219,16 @@ public class ZipEngineTest {
         assertEquals("742", book.ordered().get(0));
         book.clear();
     }
+
+    @Test
+    public void 解压失败不留下刚建的空输出目录() throws Exception {
+        File src = sample("simple742.zip");
+        File base = Files.createTempDirectory("lvxia-fail-clean").toFile();
+        ArchiveEngine.DeepResult dr = ArchiveEngine.extractDeepAuto(
+                RuntimeEnvironment.getApplication(), src.getAbsolutePath(), "simple742.zip",
+                base, Collections.emptyList(), 1, new Cb(), 2);
+        assertEquals(ArchiveEngine.ERR_PASSWORD, dr.code);
+        assertFalse("失败后不应留下同名空目录挡住下次重试",
+                new File(base, "simple742").exists());
+    }
 }

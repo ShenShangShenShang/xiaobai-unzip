@@ -2582,18 +2582,25 @@ public class MainActivity extends Activity {
             dlg.setOnDismissListener(d -> {
                 if (passwordLatch == latch) passwordLatch = null;
                 passwordDialog = null;
-                latch.countDown();
+                // 点「解压」时先把密码写进 passwordAnswer 再 dismiss；dismiss 回调
+                // 不能再把它清成 null，否则后台线程醒来只拿到 null，正确密码也被当成跳过。
+                if (passwordAnswer == null) latch.countDown();
             });
             passwordDialog = dlg;
             dlg.show();
         });
+        boolean answered = false;
         try {
             // 兜底：Activity 被系统回收、弹窗没机会显示时，后台线程不能永远卡住
-            latch.await(5, TimeUnit.MINUTES);
+            answered = latch.await(5, TimeUnit.MINUTES);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        if (passwordLatch == latch) releasePasswordWait();
+        if (!answered) {
+            if (passwordLatch == latch) releasePasswordWait();
+            return null;
+        }
+        if (passwordLatch == latch) passwordLatch = null;
         return passwordAnswer;
     }
 
