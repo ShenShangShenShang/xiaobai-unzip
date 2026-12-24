@@ -10,4 +10,5 @@ app/build/
 .gradle/
 *.apk
 *.exe
+keystore.properties
 !desktop/bin/7z.exe
