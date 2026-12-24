@@ -2,6 +2,12 @@ plugins {
     id 'com.android.application'
 }
 
+def keystorePropertiesFile = rootProject.file('keystore.properties')
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
 android {
     namespace 'com.shenshang.lvxia'
     compileSdk 34
@@ -20,10 +26,12 @@ android {
 
     signingConfigs {
         release {
-            storeFile file('F:/Tools/DevTools/android-keys/test-release.jks')
-            storePassword 'test123456'
-            keyAlias 'testrelease'
-            keyPassword 'test123456'
+            if (keystorePropertiesFile.exists()) {
+                storeFile file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
         }
     }
 
@@ -82,4 +90,3 @@ dependencies {
 
 
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
-
