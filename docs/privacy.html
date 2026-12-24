@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小白解压隐私政策</title>
+<style>
+:root{--blue:#1a6fe8;--ink:#1b2430;--muted:#667085;--line:#dbe4f0;--bg:#f4f7fb;}
+*{box-sizing:border-box;}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;line-height:1.85;font-size:16px;}
+.wrap{max-width:900px;margin:0 auto;padding:32px 16px 64px;}
+.card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:34px 36px;box-shadow:0 8px 30px rgba(20,50,90,.06);}
+.badge{display:inline-block;background:#eaf2ff;color:var(--blue);font-size:13px;font-weight:700;padding:5px 11px;border-radius:999px;margin-bottom:12px;}
+h1{font-size:30px;line-height:1.35;margin:0 0 8px;letter-spacing:.5px;}
+.meta{color:var(--muted);font-size:14px;margin-bottom:22px;}
+.summary{background:#f6f9ff;border:1px solid #d7e6ff;border-radius:12px;padding:16px 18px;margin:18px 0 26px;color:#173b6c;font-weight:600;}
+h2{font-size:19px;margin:30px 0 10px;padding-left:12px;border-left:4px solid var(--blue);line-height:1.45;}
+p{margin:10px 0;}
+table{width:100%;border-collapse:collapse;margin:14px 0 18px;font-size:14px;line-height:1.65;}
+th,td{border:1px solid var(--line);padding:10px 12px;text-align:left;vertical-align:top;}
+th{background:#eef3fa;color:#1b3a63;font-weight:700;}
+a{color:var(--blue);word-break:break-all;text-decoration:none;}
+a:hover{text-decoration:underline;}
+.footer{margin-top:32px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;}
+@media(max-width:640px){.card{padding:24px 18px;border-radius:12px}.wrap{padding:18px 10px 40px}h1{font-size:24px}h2{font-size:17px}table{font-size:13px}th,td{padding:8px 8px}}
+@media print{body{background:#fff}.wrap{padding:0}.card{border:0;box-shadow:none;padding:0}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="card">
+<div class="badge">Android 版 v2.10.9 · 离线无广告版</div>
+<h1>小白解压隐私政策</h1>
+<div class="meta">更新日期：2026年12月24日　|　生效日期：2026年12月24日</div>
+<div class="summary">本地离线处理 · 不收集个人信息 · 不上传文件 · 当前版本无广告</div>
+
+<h2>一、核心说明</h2>
+<p>小白解压（以下简称“本应用”）是一款 Android 本地解压与压缩工具，由个人开发者邓子芃（应用内昵称：神殇）开发和运营。我们重视你的个人信息和文件安全。本政策适用于 Android 版小白解压 V2.10.9（离线无广告版）。</p>
+<p>当前版本不申请 INTERNET 权限，不接入广告、统计、推送、登录、支付或其他第三方数据收集 SDK；不收集设备标识码、位置、通讯录、短信、通话记录、相机、麦克风、应用列表等信息，也不向任何服务器上传压缩包、文件名、密码或解压结果。</p>
+
+<h2>二、存储权限与文件处理</h2>
+<p>本应用需要存储相关权限才能读取你选择的压缩包、扫描批量导入的文件夹、读取分卷文件，并把解压或压缩结果写入你指定的目录。所有文件处理都在你的设备本地完成。</p>
+<table>
+<thead><tr><th>权限</th><th>适用系统</th><th>使用目的</th><th>拒绝后的影响</th></tr></thead>
+<tbody>
+<tr><td>所有文件访问权限（MANAGE_EXTERNAL_STORAGE）</td><td>Android 11 及以上</td><td>读取任意目录中的压缩包和分卷、批量扫描导入文件夹、向指定目录写出解压/压缩结果、校验并删除你勾选的原包</td><td>无法扫描目录或读写任意位置的文件，只能使用应用私有目录，核心解压功能受限</td></tr>
+<tr><td>读取外部存储（READ_EXTERNAL_STORAGE）</td><td>Android 12 及以下（maxSdkVersion 32）</td><td>读取外部存储中的压缩包及分卷</td><td>无法读取外部存储中的压缩包</td></tr>
+<tr><td>写入外部存储（WRITE_EXTERNAL_STORAGE）</td><td>Android 10 及以下（maxSdkVersion 29）</td><td>向外部存储写出解压/压缩结果、删除你明确勾选的原包</td><td>无法向公共目录写出文件或删除原包</td></tr>
+</tbody>
+</table>
+<p>本应用只处理你主动选择、导入或通过系统“打开方式/分享”传入的压缩包及其分卷和嵌套包；不会在后台扫描无关文件，也不会修改未授权的文件。</p>
+
+<h2>三、本机保存的信息</h2>
+<p>本应用不注册账号，不建立云端账户。以下数据只保存在应用私有存储中：</p>
+<table>
+<thead><tr><th>数据类型</th><th>保存位置</th><th>用途</th><th>删除方式</th></tr></thead>
+<tbody>
+<tr><td>密码本</td><td>应用私有 SharedPreferences（未额外加密）</td><td>保存你手动添加或解压成功后自动记入的压缩包密码</td><td>应用内删除条目；清除应用数据或卸载应用</td></tr>
+<tr><td>应用设置</td><td>应用私有 SharedPreferences</td><td>默认解压目录、校验开关、删除原包开关、穷举简单密码开关等</td><td>清除应用数据或卸载应用</td></tr>
+<tr><td>输出记录</td><td>应用私有 SharedPreferences</td><td>记录已生成的输出文件和目录，方便你查看、分享或清理</td><td>应用内删除记录；清除应用数据或卸载应用</td></tr>
+<tr><td>解压/压缩产物与临时文件</td><td>你选择的输出目录、应用私有缓存/分享目录</td><td>完成解压或压缩、通过 FileProvider 分享结果</td><td>在文件管理器中删除；清除应用数据会删除应用私有目录，不会删除你公共目录中的产物</td></tr>
+</tbody>
+</table>
+<p>本应用已关闭系统云备份（allowBackup=false），上述数据不会由本应用上传到云端。</p>
+
+<h2>四、剪贴板使用</h2>
+<p>只有你在应用内主动点击“复制路径”“复制群号”或“复制链接”时，本应用才会把对应文本写入系统剪贴板，方便你粘贴到文件管理器、浏览器或聊天窗口。本应用不读取剪贴板内容，也不在后台访问剪贴板。</p>
+
+<h2>五、共享、转让和公开披露</h2>
+<p>当前版本不向任何第三方共享、转让或公开披露你的个人信息、文件或密码。应用内含的开源解压库仅在本机运行，不联网、不收集数据。</p>
+
+<h2>六、第三方 SDK</h2>
+<p>当前版本不接入广告、统计、推送、崩溃上报或其他第三方 SDK。后续版本如接入广告或其它服务，我们会在发布前更新本政策，逐项列明 SDK 名称、使用目的、可能收集的信息和隐私政策链接，并按适用要求取得你的同意后再初始化相关 SDK。</p>
+
+<h2>七、未成年人保护</h2>
+<p>本应用不收集任何个人信息，也不主动面向未成年人收集数据。未成年人使用本应用处理文件时，建议在监护人指导下使用，并注意不要在本机保存不必要的高敏感密码。</p>
+
+<h2>八、你的权利</h2>
+<p>你可以在系统设置中随时撤回或修改存储权限；可以在应用内删除密码本条目、输出记录，或通过系统设置清除本应用数据、卸载本应用来删除本机保存的信息。你主动解压或压缩生成的文件保存在你选择的目录中，需要你自行在文件管理器中删除。</p>
+<p>如果你对本政策或个人信息处理有疑问，可以通过本政策末尾的联系渠道联系我们。</p>
+
+<h2>九、数据安全</h2>
+<p>当前版本不联网传输文件，数据主要风险来自设备本身。密码本内容保存在应用私有存储中，未做额外加密；请勿在共用设备或已 Root 的设备中保存高敏感密码。卸载应用或清除应用数据会删除密码本、设置和输出记录，请自行做好必要备份。</p>
+
+<h2>十、政策更新</h2>
+<p>当应用功能、权限、第三方 SDK 或法律法规要求发生变化时，我们可能更新本政策。更新后的政策会标注新的更新日期；如变化涉及新的信息收集或需要重新取得同意，我们会在应用内以显著方式提示。</p>
+
+<h2>十一、联系我们</h2>
+<p>开发者：邓子芃（个人开发者；应用内昵称：神殇）</p>
+<p>联系邮箱：<a href="mailto:1316958190@qq.com">1316958190@qq.com</a>；QQ 群 908745038；GitHub Issues：<a href="https://github.com/ShenShangShenShang/xiaobai-unzip/issues">https://github.com/ShenShangShenShang/xiaobai-unzip/issues</a> 。你也可以通过应用商店公示的开发者联系方式与我们联系。我们会在收到反馈后尽快处理。</p>
+
+<h2>十二、附则</h2>
+<p>本政策自发布之日起生效。当前版本为离线无广告版；如后续发布带广告的版本，将以更新后的隐私政策和应用内提示为准。</p>
+
+<div class="footer">小白解压 · 隐私政策 · 适用 Android 版 v2.10.9</div>
+</div>
+</div>
+</body>
+</html>
