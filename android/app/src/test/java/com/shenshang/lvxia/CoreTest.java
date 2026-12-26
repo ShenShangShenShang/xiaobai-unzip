@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -38,6 +39,11 @@ public class CoreTest {
 
     private Application app() {
         return RuntimeEnvironment.getApplication();
+    }
+
+    @Before
+    public void 同意隐私政策() {
+        TestPrivacy.accept();
     }
 
     // ---------------------------------------------------------------- Util

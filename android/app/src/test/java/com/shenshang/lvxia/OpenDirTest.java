@@ -34,6 +34,7 @@ public class OpenDirTest {
     @Before
     public void 给足存储权限() {
         MainActivity.storageAccessForTest = true;
+        TestPrivacy.accept();
     }
 
     @After

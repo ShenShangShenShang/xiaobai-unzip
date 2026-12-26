@@ -78,6 +78,7 @@ public class FlowTest {
     @org.junit.Before
     public void 给足存储权限() {
         MainActivity.storageAccessForTest = true;
+        TestPrivacy.accept();
     }
 
     @org.junit.After

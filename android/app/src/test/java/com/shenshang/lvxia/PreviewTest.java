@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.view.View;
 import android.view.ViewGroup;
 
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -28,6 +29,11 @@ import org.robolectric.shadows.ShadowLooper;
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = 33, qualifiers = "zh-rCN-w411dp-h891dp-xhdpi")
 public class PreviewTest {
+
+    @Before
+    public void 同意隐私政策() {
+        TestPrivacy.accept();
+    }
 
     private File shotFile(String name) {
         File dir = new File(System.getProperty("java.io.tmpdir"), "lvxia-preview");

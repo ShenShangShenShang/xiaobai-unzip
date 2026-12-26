@@ -46,6 +46,7 @@ public class UpdateFeaturesTest {
     @Before
     public void reset() {
         MainActivity.storageAccessForTest = true;
+        TestPrivacy.accept();
         PasswordBook b = new PasswordBook(app());
         b.clear();
         OutputSettings os = new OutputSettings(app());

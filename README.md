@@ -4,7 +4,7 @@
 > **源码开放，但禁止商用**（PolyForm Noncommercial License 1.0.0）。
 > 制作者：**神殇**　反馈与建议：**QQ 群 908745038**
 >
-> 当前版本：电脑版 **v2.10.8** / 安卓版 **v2.10.9** / Linux **v2.8.0**
+> 当前版本：电脑版 **v2.10.8** / 安卓版 **v2.10.11** / Linux **v2.8.0**
 
 ## 下载（按设备选）
 
@@ -15,14 +15,14 @@
 | Windows 10 / 11（64 位） | **[XiaoBaiJieya-Windows-10-11-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Windows-10-11-x64.exe)** |
 | Windows 7（64 位） | **[XiaoBaiJieya-Windows-7-x64.exe](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v1.8.2/XiaoBaiJieya-Windows-7-x64.exe)** |
 | Linux（64 位） | **[XiaoBaiJieya-Linux-x86_64.tar.gz](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Linux-x86_64.tar.gz)** |
-| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Android.apk)** |
+| 安卓手机 | **[XiaoBaiJieya-Android.apk](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.10.11/XiaoBaiJieya-Android.apk)** |
 | Windows 使用说明 | [XiaoBaiJieya-Manual-Windows.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Manual-Windows.txt) |
 | 安卓使用说明 | [XiaoBaiJieya-Manual-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-Manual-Android.txt) |
 | 安卓测试报告 | [XiaoBaiJieya-TestReport-Android.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/XiaoBaiJieya-TestReport-Android.txt) |
-| 安卓文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.8.0/SHA256SUMS.txt) |
+| 安卓文件校验值 | [SHA256SUMS.txt](https://github.com/ShenShangShenShang/xiaobai-unzip/releases/download/v2.10.11/SHA256SUMS.txt) |
 
 - **Windows 版**：单文件 exe，7-Zip 已内置，下载后双击就能用，不用另装任何东西。
-- **安卓版**：测试签名，与旧版同证书，可直接覆盖升级。
+- **安卓版**：正式签名，与旧版同证书，可直接覆盖升级。
 - **Linux 版**：在 Ubuntu 22.04 x86_64 实机构建，内置静态 7zz。解压后运行 `XiaoBaiJieya-Linux-x86_64`；如果没有执行权限，先在终端执行 `chmod +x XiaoBaiJieya-Linux-x86_64`。其他发行版可能需要补 glibc/Tk 依赖。
 
 ## 为什么做
@@ -168,7 +168,7 @@ gradle assembleRelease   # JDK 17 + SDK 34
 
 - rar 只能解、不能压（7-Zip 的能力边界）
 - Android 没有「打开文件夹」的标准接口，部分系统只会弹网盘；此时用应用内目录列表或复制路径
-- 手机版 APK 为测试签名，装之前先卸旧版
+- 手机版 APK 为正式签名，可直接覆盖旧版升级
 - Linux 版在 Ubuntu 22.04 x86_64 实机验证；其他发行版可能需要补 glibc/Tk 依赖
 
 ## 开源协议

@@ -65,12 +65,18 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT_PWD = 2004;
     private static final int REQ_PICK_TREE = 2005;
     private static final int MAX_DEPTH = 5;
+    private static final String PRIVACY_PREFS = "privacy_consent";
+    private static final String PRIVACY_ACCEPTED = "accepted";
+    private static final String PRIVACY_POLICY_URL =
+            "https://shenshangshenshang.github.io/xiaobai-unzip/privacy.html";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private PasswordBook pwdBook;
     private OutputHistory outHistory;
     private OutputSettings outSettings;
+    private boolean privacyAccepted;
+    private AlertDialog privacyDialog;
 
     // 输出目录（解压页 / 压缩页各自独立）
     private EditText unzipDefaultEdit, unzipThisEdit, compressDefaultEdit, compressThisEdit;
@@ -151,15 +157,25 @@ public class MainActivity extends Activity {
         maxCompressThreads = CompressEngine.maxThreads();
         compThreads = CompressEngine.defaultThreads();
         outSubDir = getPreferences(MODE_PRIVATE).getString("outSub", "小白解压");
+        privacyAccepted = isPrivacyAccepted();
         buildUi();
-        consumeIncoming(getIntent());
+        if (privacyAccepted) {
+            consumeIncoming(getIntent());
+        } else {
+            showPrivacyDialog();
+        }
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        consumeIncoming(intent);
+        if (privacyAccepted) consumeIncoming(intent);
+    }
+
+    private boolean isPrivacyAccepted() {
+        return getSharedPreferences(PRIVACY_PREFS, MODE_PRIVATE)
+                .getBoolean(PRIVACY_ACCEPTED, false);
     }
 
     /** 常见的压缩包后缀，只用来做一次快速预判，判断错了后面还会再探一次头 */
@@ -249,9 +265,88 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!privacyAccepted) {
+            if (privacyDialog == null || !privacyDialog.isShowing()) showPrivacyDialog();
+            return;
+        }
         refreshPermissionCard();
         if (recentBox.getChildCount() == 0) scanRecent();
         if (historyBox.getChildCount() == 0) refreshHistory();
+    }
+
+    /** 首次启动（或尚未同意本政策时）先弹出隐私政策，同意前不扫描、不处理任何文件。 */
+    private void showPrivacyDialog() {
+        if (privacyDialog != null && privacyDialog.isShowing()) return;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = UiKit.dp(this, 22);
+        box.setPadding(p, UiKit.dp(this, 8), p, UiKit.dp(this, 4));
+
+        TextView title = new TextView(this);
+        title.setText("欢迎使用小白解压");
+        title.setTextSize(18);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTextColor(UiKit.TEXT);
+        box.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("在使用前，请仔细阅读并同意《小白解压隐私政策》。\n\n"
+                + "本应用为本地离线工具，不收集或上传你的个人信息、压缩包和密码。"
+                + "点击“同意并继续”表示你已阅读并同意上述隐私政策。");
+        body.setTextSize(14);
+        body.setTextColor(0xFF374151);
+        body.setLineSpacing(UiKit.dp(this, 4), 1.15f);
+        body.setPadding(0, UiKit.dp(this, 10), 0, UiKit.dp(this, 4));
+        box.addView(body);
+
+        TextView link = new TextView(this);
+        link.setText("查看完整《隐私政策》");
+        link.setTextSize(13);
+        link.setTextColor(UiKit.BLUE);
+        link.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        link.setPadding(0, UiKit.dp(this, 8), 0, UiKit.dp(this, 8));
+        link.setOnClickListener(v -> openPrivacyPolicy());
+        box.addView(link);
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setView(box)
+                .setCancelable(false)
+                .setNegativeButton("不同意并退出", null)
+                .setPositiveButton("同意并继续", null)
+                .create();
+        dlg.setCanceledOnTouchOutside(false);
+        dlg.setOnShowListener(d -> {
+            dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
+                dlg.dismiss();
+                finishAndRemoveTask();
+            });
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> agreePrivacyAndContinue(dlg));
+        });
+        dlg.setOnDismissListener(d -> {
+            if (privacyDialog == dlg) privacyDialog = null;
+        });
+        privacyDialog = dlg;
+        dlg.show();
+    }
+
+    private void agreePrivacyAndContinue(AlertDialog dlg) {
+        getSharedPreferences(PRIVACY_PREFS, MODE_PRIVATE).edit()
+                .putBoolean(PRIVACY_ACCEPTED, true).commit();
+        privacyAccepted = true;
+        if (dlg != null && dlg.isShowing()) dlg.dismiss();
+        refreshPermissionCard();
+        if (recentBox.getChildCount() == 0) scanRecent();
+        if (historyBox.getChildCount() == 0) refreshHistory();
+        consumeIncoming(getIntent());
+    }
+
+    private void openPrivacyPolicy() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)));
+        } catch (Exception e) {
+            copyToClipboard(PRIVACY_POLICY_URL, "隐私政策链接已复制，粘贴到浏览器打开");
+        }
     }
 
     // ============================================================ 界面搭建
@@ -3933,6 +4028,8 @@ public class MainActivity extends Activity {
         qq.setOnClickListener(v -> copyToClipboard("908745038", "群号已复制：908745038"));
         TextView repo = aboutRow(box, "开源", "github.com/ShenShangShenShang/xiaobai-unzip", true);
         repo.setOnClickListener(v -> openRepo());
+        TextView privacy = aboutRow(box, "隐私政策", "查看《小白解压隐私政策》", true);
+        privacy.setOnClickListener(v -> openPrivacyPolicy());
         aboutRow(box, "内核", "7-Zip · libarchive · Commons Compress", false);
         aboutRow(box, "协议", "开源，禁止商用 + NO CLAUDE（PolyForm Noncommercial 1.0.0）", false);
 
