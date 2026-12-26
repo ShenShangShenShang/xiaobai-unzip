@@ -39,22 +39,22 @@ jobs:
           curl -fL --retry 3 -o /tmp/SHA256SUMS.txt "https://aka.doubaocdn.com/s/4B9RU6wVPe"
           echo "e80ece9f2dd10fceafa20f4eaa7fce1e616b149adf3c9130c6f5b6c1cd68f650  /tmp/XiaoBaiJieya-Android.apk" | sha256sum -c -
           cat > /tmp/release_notes.md <<'EOF'
-# 小白解压 安卓版 v2.10.11
+          # 小白解压 安卓版 v2.10.11
 
-## 修复手机版压缩视频失败（引擎退出码 159）
+          ## 修复手机版压缩视频失败（引擎退出码 159）
 
-- 根因：Android 应用沙箱的 seccomp 拦截静态 glibc 版 `lib7zzs.so` 启动时调用的 `set_robust_list` 系统调用，进程收到 SIGSYS 被杀，界面表现为「压缩失败：引擎退出码 159：未知错误」；与嵌套层数、密码、自定义目录无关。
-- 修复：arm64-v8a 与 armeabi-v7a 双架构 `lib7zzs.so` 均已打补丁，跳过被拦截的系统调用，在应用沙箱内正常启动；无需 root，不改系统。
-- 实测：Honor NTH-AN00（Android 14 / SDK 34）UI 全流程——快速压缩 + 2 层嵌套 + 密码 123456 + 自定义默认压缩目录，8 MB 视频成功压缩；双层 7z 均可用密码解开，最内层视频 SHA-256 与原文件一致。
-- 安卓版：v2.10.11（versionCode 33），正式签名，与旧版同证书，可直接覆盖升级。电脑版无改动，维持 v2.10.8。
+          - 根因：Android 应用沙箱的 seccomp 拦截静态 glibc 版 `lib7zzs.so` 启动时调用的 `set_robust_list` 系统调用，进程收到 SIGSYS 被杀，界面表现为「压缩失败：引擎退出码 159：未知错误」；与嵌套层数、密码、自定义目录无关。
+          - 修复：arm64-v8a 与 armeabi-v7a 双架构 `lib7zzs.so` 均已打补丁，跳过被拦截的系统调用，在应用沙箱内正常启动；无需 root，不改系统。
+          - 实测：Honor NTH-AN00（Android 14 / SDK 34）UI 全流程——快速压缩 + 2 层嵌套 + 密码 123456 + 自定义默认压缩目录，8 MB 视频成功压缩；双层 7z 均可用密码解开，最内层视频 SHA-256 与原文件一致。
+          - 安卓版：v2.10.11（versionCode 33），正式签名，与旧版同证书，可直接覆盖升级。电脑版无改动，维持 v2.10.8。
 
-## 下载
+          ## 下载
 
-- `XiaoBaiJieya-Android.apk` — 安卓正式签名 APK
-- `SHA256SUMS.txt` — 校验值
+          - `XiaoBaiJieya-Android.apk` — 安卓正式签名 APK
+          - `SHA256SUMS.txt` — 校验值
 
-SHA-256：`e80ece9f2dd10fceafa20f4eaa7fce1e616b149adf3c9130c6f5b6c1cd68f650`
-EOF
+          SHA-256：`e80ece9f2dd10fceafa20f4eaa7fce1e616b149adf3c9130c6f5b6c1cd68f650`
+          EOF
           if gh release view v2.10.11 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload v2.10.11 /tmp/XiaoBaiJieya-Android.apk /tmp/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
           else
