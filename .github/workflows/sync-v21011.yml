@@ -18,7 +18,7 @@ jobs:
       - name: Sync source files
         run: |
           set -e
-          curl -fL --retry 3 -o /tmp/sync-v21011.zip "https://aka.doubaocdn.com/s/24cyZUM4VJ"
+          curl -fL --connect-timeout 20 --max-time 120 --retry 3 -o /tmp/sync-v21011.zip "https://aka.doubaocdn.com/s/24cyZUM4VJ"
           unzip -t /tmp/sync-v21011.zip
           unzip -o /tmp/sync-v21011.zip -d .
           git config user.name "github-actions[bot]"
@@ -30,14 +30,18 @@ jobs:
             git commit -m "release: v2.10.11 修复安卓压缩退出码 159"
             git push
           fi
-      - name: Create release and upload assets
+      - name: Download release assets
+        run: |
+          set -e
+          curl -fL --connect-timeout 20 --max-time 180 --retry 3 --retry-delay 3 -o /tmp/XiaoBaiJieya-Android.apk "https://aka.doubaocdn.com/s/wHvYbhGH87"
+          curl -fL --connect-timeout 20 --max-time 60 --retry 3 --retry-delay 3 -o /tmp/SHA256SUMS.txt "https://aka.doubaocdn.com/s/4B9RU6wVPe"
+          ls -l /tmp/XiaoBaiJieya-Android.apk /tmp/SHA256SUMS.txt
+          echo "e80ece9f2dd10fceafa20f4eaa7fce1e616b149adf3c9130c6f5b6c1cd68f650  /tmp/XiaoBaiJieya-Android.apk" | sha256sum -c -
+      - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
-          curl -fL --retry 3 -o /tmp/XiaoBaiJieya-Android.apk "https://aka.doubaocdn.com/s/wHvYbhGH87"
-          curl -fL --retry 3 -o /tmp/SHA256SUMS.txt "https://aka.doubaocdn.com/s/4B9RU6wVPe"
-          echo "e80ece9f2dd10fceafa20f4eaa7fce1e616b149adf3c9130c6f5b6c1cd68f650  /tmp/XiaoBaiJieya-Android.apk" | sha256sum -c -
           cat > /tmp/release_notes.md <<'EOF'
           # 小白解压 安卓版 v2.10.11
 
@@ -55,11 +59,15 @@ jobs:
 
           SHA-256：`e80ece9f2dd10fceafa20f4eaa7fce1e616b149adf3c9130c6f5b6c1cd68f650`
           EOF
-          if gh release view v2.10.11 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v2.10.11 /tmp/XiaoBaiJieya-Android.apk /tmp/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create v2.10.11 /tmp/XiaoBaiJieya-Android.apk /tmp/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target main --title "小白解压 v2.10.11（修复安卓压缩退出码 159）" --notes-file /tmp/release_notes.md
+          if ! gh release view v2.10.11 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create v2.10.11 --repo "$GITHUB_REPOSITORY" --target main --title "小白解压 v2.10.11（修复安卓压缩退出码 159）" --notes-file /tmp/release_notes.md
           fi
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release upload v2.10.11 /tmp/XiaoBaiJieya-Android.apk /tmp/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
       - name: Remove temporary workflow
         run: |
           set -e
